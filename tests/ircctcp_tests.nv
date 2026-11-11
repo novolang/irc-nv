@@ -1,0 +1,151 @@
+// tests/ircctcp_tests.nv — CTCP messages and their two kinds of quoting, as
+// the specification gives them (the Client-to-Client Protocol draft by Klaus
+// Zeuge, Carlo Wood and Troy Rollo, section 3 for the low level and section
+// 4 for the CTCP level).  The expected octets are written out from the rules.
+
+use std.str
+use std.test
+use ircctcp
+use ircview
+use ircwire
+
+fn text(s: Str) -> IrcText
+    var t: IrcText = Vec.new()
+    for k in 0..str.len(s)
+        let _ = t.push(str.byte_at_or(s, k, 0) as u8)
+    t
+
+fn encoded(cmd: Str, arg: Str) -> Str
+    var out: IrcText = Vec.new()
+    if not ircctcp.ctcp_encode_str(cmd, arg, var out)
+        return "<refused>"
+    ircview.irc_text_str(var out)
+
+fn decoded(s: Str) -> Str
+    var t = text(s)
+    var cmd: IrcText = Vec.new()
+    var arg: IrcText = Vec.new()
+    if not ircctcp.ctcp_decode(var t, var cmd, var arg)
+        return "<not ctcp>"
+    ircview.irc_text_str(var cmd) + "|" + ircview.irc_text_str(var arg)
+
+@test
+fn a_message_is_the_command_and_the_argument_between_two_ones()
+    test.assert_eq(encoded("ACTION", "waves"), "\x01ACTION waves\x01")
+    test.assert_eq(encoded("VERSION", ""), "\x01VERSION\x01")
+    test.assert_eq(encoded("PING", "1234 5678"), "\x01PING 1234 5678\x01")
+
+@test
+fn the_ctcp_level_quotes_a_one_and_a_backslash()
+    test.assert_eq(encoded("X", "a\x01b"), "\x01X a\\ab\x01")
+    test.assert_eq(encoded("X", "a\\b"), "\x01X a\\\\b\x01")
+    test.assert_eq(encoded("X", "\\\x01"), "\x01X \\\\\\a\x01")
+
+@test
+fn the_low_level_quotes_nul_lf_cr_and_sixteen()
+    test.assert_eq(encoded("X", "a\x00b"), "\x01X a\x100b\x01")
+    test.assert_eq(encoded("X", "a\nb"), "\x01X a\x10nb\x01")
+    test.assert_eq(encoded("X", "a\rb"), "\x01X a\x10rb\x01")
+    test.assert_eq(encoded("X", "a\x10b"), "\x01X a\x10\x10b\x01")
+
+@test
+fn decoding_undoes_both_in_the_other_order()
+    test.assert_eq(decoded("\x01ACTION waves\x01"), "ACTION|waves")
+    test.assert_eq(decoded("\x01VERSION\x01"), "VERSION|")
+    test.assert_eq(decoded("\x01X a\\ab\x01"), "X|a\x01b")
+    test.assert_eq(decoded("\x01X a\\\\b\x01"), "X|a\\b")
+    test.assert_eq(decoded("\x01X a\x100b\x01"), "X|a\x00b")
+    test.assert_eq(decoded("\x01X a\x10nb\x01"), "X|a\nb")
+    test.assert_eq(decoded("\x01X a\x10rb\x01"), "X|a\rb")
+    test.assert_eq(decoded("\x01X a\x10\x10b\x01"), "X|a\x10b")
+    // A space in the argument stays; only the first one ends the command.
+    test.assert_eq(decoded("\x01PING a  b\x01"), "PING|a  b")
+
+@test
+fn the_closing_one_is_optional_and_stray_quotes_are_dropped()
+    test.assert_eq(decoded("\x01PING 123"), "PING|123")
+    test.assert_eq(decoded("\x01A \\b\x01"), "A|b")
+    test.assert_eq(decoded("\x01A b\\\x01"), "A|b")
+    test.assert_eq(decoded("\x01A \x10x\x01"), "A|x")
+    test.assert_eq(decoded("\x01A b\x10\x01"), "A|b")
+
+@test
+fn what_is_not_a_message_is_refused()
+    test.assert_eq(decoded("plain"), "<not ctcp>")
+    test.assert_eq(decoded(""), "<not ctcp>")
+    test.assert_eq(decoded("\x01\x01"), "<not ctcp>")
+    test.assert_eq(decoded("\x01 x\x01"), "<not ctcp>")
+    var plain = text("plain")
+    test.assert_eq(ircctcp.ctcp_is(var plain), false)
+    var yes = text("\x01x")
+    test.assert_eq(ircctcp.ctcp_is(var yes), true)
+    var empty = text("")
+    test.assert_eq(ircctcp.ctcp_is(var empty), false)
+
+@test
+fn a_message_that_does_not_fit_is_refused_whole()
+    test.assert_eq(encoded("", "x"), "<refused>")
+    test.assert_eq(encoded("A B", "x"), "<refused>")
+    test.assert_eq(encoded(str.repeat("a", 600), ""), "<refused>")
+    // 512 octets exactly: the one, 510 of command and the one.
+    test.assert_eq(str.len(encoded(str.repeat("a", 510), "")), 512)
+    test.assert_eq(encoded(str.repeat("a", 511), ""), "<refused>")
+    // The space does not fit, then the argument does not.
+    test.assert_eq(encoded(str.repeat("a", 511), "x"), "<refused>")
+    test.assert_eq(encoded(str.repeat("a", 510), "x"), "<refused>")
+    // A quoted octet is two and needs room for both.
+    test.assert_eq(encoded(str.repeat("a", 507), "\n\n"), "<refused>")
+    test.assert_eq(encoded(str.repeat("a", 508), "\n"), "<refused>")
+    // An argument over 512 octets.
+    test.assert_eq(encoded("X", str.repeat("a", 513)), "<refused>")
+    var out: IrcText = Vec.new()
+    var arg = text("x")
+    test.assert_eq(ircctcp.ctcp_encode("", var arg, var out), false)
+    test.assert_eq(out.len(), 0)
+    test.assert_eq(ircctcp.ctcp_encode("X", var arg, var out), true)
+
+@test
+fn the_four_commands_are_named()
+    var action = text("ACTION")
+    var version = text("VERSION")
+    var ping = text("PING")
+    var clock = text("TIME")
+    var other = text("DCC")
+    var lower = text("action")
+    var longer = text("ACTIONS")
+    var shorter = text("PIN")
+    test.assert_eq(ircctcp.ctcp_kind(var action), ircctcp.CTCP_ACTION)
+    test.assert_eq(ircctcp.ctcp_kind(var version), ircctcp.CTCP_VERSION)
+    test.assert_eq(ircctcp.ctcp_kind(var ping), ircctcp.CTCP_PING)
+    test.assert_eq(ircctcp.ctcp_kind(var clock), ircctcp.CTCP_TIME)
+    test.assert_eq(ircctcp.ctcp_kind(var other), ircctcp.CTCP_OTHER)
+    test.assert_eq(ircctcp.ctcp_kind(var lower), ircctcp.CTCP_OTHER)
+    test.assert_eq(ircctcp.ctcp_kind(var longer), ircctcp.CTCP_OTHER)
+    test.assert_eq(ircctcp.ctcp_kind(var shorter), ircctcp.CTCP_OTHER)
+    test.assert_eq(ircctcp.CTCP_DELIM, 1)
+
+@test
+fn the_replies_are_built()
+    var out: IrcText = Vec.new()
+    test.assert_eq(ircctcp.ctcp_action("waves", var out), true)
+    test.assert_eq(ircview.irc_text_str(var out), "\x01ACTION waves\x01")
+    test.assert_eq(ircctcp.ctcp_version_reply("novo", "0.1", "arm", var out), true)
+    test.assert_eq(ircview.irc_text_str(var out), "\x01VERSION novo:0.1:arm\x01")
+    var arg = text("12345")
+    test.assert_eq(ircctcp.ctcp_ping_reply(var arg, var out), true)
+    test.assert_eq(ircview.irc_text_str(var out), "\x01PING 12345\x01")
+    test.assert_eq(ircctcp.ctcp_time_reply("Wed, 11 Nov 2026 12:00:00 +0000", var out), true)
+    test.assert_eq(ircview.irc_text_str(var out), "\x01TIME Wed, 11 Nov 2026 12:00:00 +0000\x01")
+
+@test
+fn a_request_goes_out_in_a_privmsg_and_a_reply_in_a_notice()
+    // Everything an encoded message holds survives the trip through decode.
+    var all = text("a\x00b\nc\rd\x01e\x10f\\g")
+    var out: IrcText = Vec.new()
+    test.assert_eq(ircctcp.ctcp_encode("X", var all, var out), true)
+    var cmd: IrcText = Vec.new()
+    var arg: IrcText = Vec.new()
+    test.assert_eq(ircctcp.ctcp_decode(var out, var cmd, var arg), true)
+    test.assert_eq(arg.len(), all.len())
+    for k in 0..all.len()
+        test.assert_eq(arg[k] as Int, all[k] as Int)

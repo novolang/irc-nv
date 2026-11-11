@@ -146,6 +146,7 @@ fn value_into(var m: IrcMsg, a: Int, b: Int, var out: IrcSmall) -> Bool []
             return false
         let _ = out.push(c as u8)
         i = i + 1
+    // cov: skip — each pass takes at least one octet of the value and the loop allows one pass more than the value has octets, so it always returns inside.
     true
 
 // Read a decimal number from `a` to `b` of the line, or -1.

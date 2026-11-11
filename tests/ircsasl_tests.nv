@@ -1,0 +1,131 @@
+// tests/ircsasl_tests.nv — SASL PLAIN (RFC 4616 section 4 for the messages),
+// base64 (RFC 4648 section 10 for the vectors) and the AUTHENTICATE lines
+// of the IRCv3 SASL specification (https://ircv3.net/specs/extensions/sasl-3.1.html):
+// 400 characters to a line, and a line `+` after a full one.
+
+use std.str
+use std.test
+use ircsasl
+use ircview
+use ircwire
+
+fn text(s: Str) -> IrcText
+    var t: IrcText = Vec.new()
+    for k in 0..str.len(s)
+        let _ = t.push(str.byte_at_or(s, k, 0) as u8)
+    t
+
+fn b64(s: Str) -> Str
+    var src = text(s)
+    var out: IrcText = Vec.new()
+    if not ircsasl.irc_base64(var src, var out)
+        return "<refused>"
+    ircview.irc_text_str(var out)
+
+fn plain(z: Str, c: Str, p: Str) -> Str
+    var out: IrcText = Vec.new()
+    if not ircsasl.irc_sasl_plain(z, c, p, var out)
+        return "<refused>"
+    ircview.irc_text_str(var out)
+
+@test
+fn base64_has_the_vectors_of_rfc_4648()
+    test.assert_eq(b64(""), "")
+    test.assert_eq(b64("f"), "Zg==")
+    test.assert_eq(b64("fo"), "Zm8=")
+    test.assert_eq(b64("foo"), "Zm9v")
+    test.assert_eq(b64("foob"), "Zm9vYg==")
+    test.assert_eq(b64("fooba"), "Zm9vYmE=")
+    test.assert_eq(b64("foobar"), "Zm9vYmFy")
+
+@test
+fn base64_uses_all_sixty_four_characters()
+    var src: IrcText = Vec.new()
+    for b in [251, 255, 191, 62, 63, 0]
+        let _ = src.push(b as u8)
+    var out: IrcText = Vec.new()
+    test.assert_eq(ircsasl.irc_base64(var src, var out), true)
+    test.assert_eq(ircview.irc_text_str(var out), "+/+/Pj8A")
+    // The octets 0 to 47 reach every one of the 64 characters, in order.
+    var run: IrcText = Vec.new()
+    for k in 0..48
+        let _ = run.push(k as u8)
+    test.assert_eq(ircsasl.irc_base64(var run, var out), true)
+    test.assert_eq(ircview.irc_text_str(var out), "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8gISIjJCUmJygpKissLS4v")
+    var big: IrcText = Vec.new()
+    for _k in 0..385
+        let _ = big.push(65 as u8)
+    test.assert_eq(ircsasl.irc_base64(var big, var out), false)
+    test.assert_eq(out.len(), 0)
+
+@test
+fn plain_is_the_three_parts_between_nuls()
+    // The messages of RFC 4616 section 4: the first with an empty authorization identity.
+    test.assert_eq(plain("", "tim", "tanstaaftanstaaf"), "\x00tim\x00tanstaaftanstaaf")
+    test.assert_eq(plain("Ursel", "Kurt", "xipj3plmq"), "Ursel\x00Kurt\x00xipj3plmq")
+    var out: IrcText = Vec.new()
+    var src = text("\x00tim\x00tanstaaftanstaaf")
+    test.assert_eq(ircsasl.irc_base64(var src, var out), true)
+    test.assert_eq(ircview.irc_text_str(var out), "AHRpbQB0YW5zdGFhZnRhbnN0YWFm")
+    var jilles = text("\x00jilles\x00sesame")
+    test.assert_eq(ircsasl.irc_base64(var jilles, var out), true)
+    test.assert_eq(ircview.irc_text_str(var out), "AGppbGxlcwBzZXNhbWU=")
+
+@test
+fn plain_refuses_what_cannot_be_carried()
+    test.assert_eq(plain("", "", "pw"), "<refused>")
+    test.assert_eq(plain("a\x00", "b", "c"), "<refused>")
+    test.assert_eq(plain("a", "b\x00", "c"), "<refused>")
+    test.assert_eq(plain("a", "b", "c\x00"), "<refused>")
+    test.assert_eq(plain("", "u", ""), "\x00u\x00")
+    // 512 octets fit, 513 do not, wherever the end falls.
+    test.assert_eq(str.len(plain("", str.repeat("a", 255), str.repeat("b", 255))), 512)
+    test.assert_eq(plain(str.repeat("z", 513), "a", "b"), "<refused>")
+    test.assert_eq(plain(str.repeat("z", 510), "ab", "c"), "<refused>")
+    test.assert_eq(plain(str.repeat("z", 510), "a", "bcd"), "<refused>")
+    test.assert_eq(plain("", str.repeat("a", 511), "bc"), "<refused>")
+    test.assert_eq(plain("", str.repeat("a", 511), ""), "<refused>")
+    test.assert_eq(plain("", str.repeat("a", 510), "bc"), "<refused>")
+    test.assert_eq(plain("", str.repeat("a", 510), "b"), "<refused>")
+
+fn auth_lines(n: Int) -> Str
+    var data: IrcText = Vec.new()
+    for _k in 0..n
+        let _ = data.push(65 as u8)
+    var t = ircwire.irc_tx_new()
+    let r = ircsasl.irc_tx_authenticate(var t, var data)
+    if r != 0
+        return "<fault " + str.from_int(r) + ">"
+    var lens = ""
+    for line in str.lines(ircview.irc_tx_str(var t))
+        if str.len(line) > 0
+            lens = lens + str.from_int(str.len(line) - 1) + " "
+    lens
+
+@test
+fn authenticate_lines_carry_400_characters_and_a_plus_after_a_full_one()
+    // Each line is "AUTHENTICATE " (13) and the characters.
+    test.assert_eq(auth_lines(0), "14 ")
+    test.assert_eq(auth_lines(3), "17 ")
+    test.assert_eq(auth_lines(297), "409 ")
+    // 300 octets are 400 characters, one full line, and so the line `+`.
+    test.assert_eq(auth_lines(300), "413 14 ")
+    test.assert_eq(auth_lines(301), "413 17 ")
+    test.assert_eq(auth_lines(384), "413 125 ")
+    test.assert_eq(auth_lines(385), "<fault 8>")
+
+@test
+fn authenticate_takes_back_the_lines_of_a_message_that_does_not_fit()
+    var t = ircwire.irc_tx_new()
+    ircwire.irc_tx_begin(var t)
+    ircwire.irc_tx_cmd(var t, "PRIVMSG")
+    ircwire.irc_tx_param(var t, "#c")
+    ircwire.irc_tx_trailing(var t, str.repeat("a", 480))
+    test.assert_eq(ircwire.irc_tx_end(var t), 0)
+    let before = ircwire.irc_tx_pending(var t)
+    var data: IrcText = Vec.new()
+    for _k in 0..384
+        let _ = data.push(65 as u8)
+    test.assert_eq(ircsasl.irc_tx_authenticate(var t, var data), ircwire.IRC_ERR_FULL)
+    test.assert_eq(ircwire.irc_tx_pending(var t), before)
+    test.assert_eq(ircsasl.IRC_AUTH_CHUNK, 400)

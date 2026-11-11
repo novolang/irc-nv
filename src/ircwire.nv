@@ -289,6 +289,7 @@ fn irc_parse(var m: IrcMsg) -> Int []
         let _ = m.p1.push(e)
         m.nparams = m.nparams + 1
         i = e
+    // cov: skip — the sixteenth pass always returns, IRC_OK at the end of the line or IRC_ERR_PARAMS before a sixteenth parameter.
     IRC_OK
 
 // Give the line one octet at a time.  An LF ends the line and a CR before it
@@ -679,6 +680,7 @@ fn tag_start(var m: IrcMsg, k: Int) -> Int []
                 return i
             item = item + 1
             i = tag_end(var m, i)
+    // cov: skip — each pass takes at least one octet of at most 1,022 tag octets and the loop allows 1,024, so it always returns inside.
     -1
 
 // The position of the `=` of the tag from `s` to `e`, or `e` when it has no
@@ -722,6 +724,7 @@ fn unescape_into(var m: IrcMsg, a: Int, b: Int, var out: IrcText) -> Bool []
             return false
         let _ = out.push(c as u8)
         i = i + 1
+    // cov: skip — each pass takes at least one octet of a value of at most 1,022 and the loop allows 1,024, so it always returns inside.
     true
 
 // The number of tags in the line.
@@ -744,6 +747,7 @@ fn irc_tag_count(var m: IrcMsg) -> Int []
         if tag_start(var m, k) < 0
             return n
         n = n + 1
+    // cov: skip — the loop runs one pass for each tag, there are at most 512 tags in 1,022 octets and the loop allows 1,024, so it always returns inside.
     n
 
 // Copy the key and the unescaped value of the `k`th tag, counting from 0,

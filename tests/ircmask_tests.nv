@@ -1,0 +1,47 @@
+// tests/ircmask_tests.nv — mask matching against the vectors of the ircdocs
+// parser-tests repository, `tests/mask-match.yaml` at commit
+// 6b417e666de20ba677b14e0189213b3706009df6 (public domain, CC0, written in
+// 2015 by Daniel Oaks).  Generated from that file, one test for each mask.
+
+use std.str
+use std.test
+use ircmap
+use ircwire
+
+fn text(s: Str) -> IrcText
+    var t: IrcText = Vec.new()
+    for k in 0..str.len(s)
+        let _ = t.push(str.byte_at_or(s, k, 0) as u8)
+    t
+
+fn check(mask: Str, yes: [Str], no: [Str])
+    for s in yes
+        var t = text(s)
+        test.assert_eq(ircmap.irc_mask_match(mask, var t, ircmap.IRC_CM_RFC1459), true)
+    for s in no
+        var t = text(s)
+        test.assert_eq(ircmap.irc_mask_match(mask, var t, ircmap.IRC_CM_RFC1459), false)
+
+@test
+fn mask_00()
+    check("*@127.0.0.1", ["coolguy!ab@127.0.0.1", "cooldud3!~bc@127.0.0.1"], ["coolguy!ab@127.0.0.5", "cooldud3!~d@124.0.0.1"])
+
+@test
+fn mask_01()
+    check("cool*@*", ["coolguy!ab@127.0.0.1", "cooldud3!~bc@127.0.0.1", "cool132!ab@example.com"], ["koolguy!ab@127.0.0.5", "cooodud3!~d@124.0.0.1"])
+
+@test
+fn mask_02()
+    check("cool!*@*", ["cool!guyab@127.0.0.1", "cool!~dudebc@127.0.0.1", "cool!312ab@example.com"], ["coolguy!ab@127.0.0.1", "cooldud3!~bc@127.0.0.1", "koolguy!ab@127.0.0.5", "cooodud3!~d@124.0.0.1"])
+
+@test
+fn mask_03()
+    check("cool!?username@*", ["cool!ausername@127.0.0.1", "cool!~username@127.0.0.1"], ["cool!username@127.0.0.1"])
+
+@test
+fn mask_04()
+    check("cool!a?*@*", ["cool!ab@127.0.0.1", "cool!abc@127.0.0.1"], ["cool!a@127.0.0.1"])
+
+@test
+fn mask_05()
+    check("cool[guy]!*@*", ["cool[guy]!guy@127.0.0.1", "cool[guy]!a@example.com"], ["coolg!ab@127.0.0.1", "cool[!ac@127.0.1.1"])

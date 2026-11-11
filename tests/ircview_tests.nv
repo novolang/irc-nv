@@ -1,0 +1,42 @@
+// tests/ircview_tests.nv — the `Str` face of the message.
+
+use std.str
+use std.test
+use ircview
+use ircwire
+
+@test
+fn load_parses_and_the_accessors_answer_text()
+    var m = ircwire.irc_msg_new()
+    test.assert_eq(ircview.irc_load(var m, "@t=1 :n!u@h PRIVMSG #c :hi there"), 0)
+    test.assert_eq(ircview.irc_cmd_str(var m), "PRIVMSG")
+    test.assert_eq(ircview.irc_param_str(var m, 0), "#c")
+    test.assert_eq(ircview.irc_param_str(var m, 1), "hi there")
+    test.assert_eq(ircview.irc_param_str(var m, 2), "")
+    test.assert_eq(ircview.irc_prefix_str(var m), "n!u@h")
+    test.assert_eq(ircview.irc_nick_str(var m), "n")
+    test.assert_eq(ircview.irc_user_str(var m), "u")
+    test.assert_eq(ircview.irc_host_str(var m), "h")
+    test.assert_eq(ircview.irc_tag_str(var m, "t") ?? "-", "1")
+    test.assert_eq(ircview.irc_tag_str(var m, "x"), None)
+
+@test
+fn load_refuses_a_line_over_the_buffer()
+    var m = ircwire.irc_msg_new()
+    test.assert_eq(ircview.irc_load(var m, "X " + str.repeat("a", 1600)), IRC_ERR_LONG)
+    test.assert_eq(ircview.irc_load(var m, ""), IRC_ERR_EMPTY)
+
+@test
+fn text_and_queue_become_strings()
+    var t: IrcText = Vec.new()
+    test.assert_eq(ircview.irc_text_str(var t), "")
+    let _ = t.push(65 as u8)
+    let _ = t.push(0 as u8)
+    test.assert_eq(str.len(ircview.irc_text_str(var t)), 2)
+    var q = ircwire.irc_tx_new()
+    test.assert_eq(ircview.irc_tx_str(var q), "")
+    ircwire.irc_tx_begin(var q)
+    ircwire.irc_tx_cmd(var q, "QUIT")
+    test.assert_eq(ircwire.irc_tx_end(var q), IRC_OK)
+    test.assert_eq(ircview.irc_tx_str(var q), "QUIT\r\n")
+    test.assert_eq(ircwire.irc_tx_pending(var q), 0)

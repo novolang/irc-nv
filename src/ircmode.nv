@@ -115,4 +115,5 @@ fn irc_modes_next(var w: IrcModeWalk, var m: IrcMsg, var s: IrcSupport) -> Int [
                 w.arg = w.argi
                 w.argi = w.argi + 1
             return 1
+    // cov: skip — each pass takes one octet of the mode string and the loop allows one more than it has, so it always returns inside.
     0

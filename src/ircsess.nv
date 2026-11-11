@@ -365,14 +365,12 @@ fn lists_plain(var m: IrcMsg, a: Int, b: Int) -> Bool []
             from = k + 1
     false
 
-// The capabilities named in parameter `i`, as a mask.  A name that begins with
+// The capabilities named in parameter `i`, which the message has, as a mask.  A name that begins with
 // `-` is counted only when `removed` is true, and only then.  A `sasl` that
 // has a value is counted only if the value lists PLAIN.
 @tier(embedded)
 @no_alloc
 fn caps_in(var m: IrcMsg, i: Int, removed: Bool) -> Int []
-    if i < 0 or i >= m.nparams
-        return 0
     var mask = 0
     var from = m.p0[i]
     let end = m.p1[i]

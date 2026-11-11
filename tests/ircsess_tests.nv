@@ -1,0 +1,438 @@
+// tests/ircsess_tests.nv — the client session: registration, capability
+// negotiation with SASL PLAIN, the nick in use, PING, and the commands.
+//
+// The exchanges are written from RFC 2812 section 3.1 (registration), the
+// IRCv3 capability negotiation (https://ircv3.net/specs/extensions/capability-negotiation.html,
+// version 302) and the IRCv3 SASL specification (sasl-3.1).  The server's
+// lines are written for these tests; they are not captures.
+
+use std.str
+use std.test
+use ircnum
+use ircsess
+use ircview
+use ircwire
+
+fn mk() -> IrcClient
+    ircsess.irc_client("bob", "bob", "Bob Jones")
+
+// Give the client a line with its CRLF and answer the event of the last octet.
+fn feed(var c: IrcClient, line: Str) -> Int
+    var ev = 0
+    let full = line + "\r\n"
+    for k in 0..str.len(full)
+        ev = ircsess.irc_rx_byte(var c, str.byte_at_or(full, k, 0))
+    ev
+
+// Everything queued, taken off.
+fn out(var c: IrcClient) -> Str
+    ircview.irc_tx_str(var c.tx)
+
+fn online() -> IrcClient
+    var c = mk()
+    let _ = ircsess.irc_connect(var c)
+    let _ = out(var c)
+    let _ = feed(var c, ":s 001 bob :Welcome")
+    c
+
+// Put `total` octets in the queue, in lines of PING.
+fn fill(var c: IrcClient, total: Int)
+    var left = total
+    for _i in 0..8
+        if left > 0
+            var chunk = left
+            if chunk > 500
+                chunk = 500
+            if left - chunk > 0 and left - chunk < 8
+                chunk = left - 8
+            ircwire.irc_tx_begin(var c.tx)
+            ircwire.irc_tx_cmd(var c.tx, "PING")
+            ircwire.irc_tx_trailing(var c.tx, str.repeat("a", chunk - 8))
+            let _ = ircwire.irc_tx_end(var c.tx)
+            left = left - chunk
+
+@test
+fn registration_sends_nick_and_user()
+    var c = mk()
+    test.assert_eq(c.state, ircsess.IRC_ST_NEW)
+    test.assert_eq(ircsess.irc_connect(var c), 0)
+    test.assert_eq(c.state, ircsess.IRC_ST_REGISTERING)
+    test.assert_eq(ircsess.irc_pending(var c), 10 + 25)
+    test.assert_eq(ircsess.irc_next(var c), 'N')
+    test.assert_eq(out(var c), "ICK bob\r\nUSER bob 0 * :Bob Jones\r\n")
+    test.assert_eq(ircsess.irc_next(var c), -1)
+    test.assert_eq(ircsess.irc_connect(var c), ircsess.IRC_ERR_STATE)
+
+@test
+fn a_password_is_sent_first_and_capabilities_are_listed_before_the_nick()
+    var c = mk()
+    ircsess.irc_set_pass(var c, "hunter2")
+    ircsess.irc_want_caps(var c, ircsess.IRC_CAP_SERVER_TIME + ircsess.IRC_CAP_MESSAGE_TAGS)
+    test.assert_eq(c.cap_want, 48)
+    test.assert_eq(ircsess.irc_connect(var c), 0)
+    test.assert_eq(out(var c), "PASS hunter2\r\nCAP LS 302\r\nNICK bob\r\nUSER bob 0 * :Bob Jones\r\n")
+
+@test
+fn arguments_that_cannot_be_sent_are_refused_at_the_start()
+    for bad in ["", "a b", "a\r", "a\n", "a\x00", str.repeat("a", 65)]
+        var c = ircsess.irc_client(bad, "u", "r")
+        test.assert_eq(c.err, IRC_ERR_ARG)
+        test.assert_eq(ircsess.irc_connect(var c), IRC_ERR_ARG)
+        var d = ircsess.irc_client("n", bad, "r")
+        test.assert_eq(d.err, IRC_ERR_ARG)
+    var e = ircsess.irc_client("n", "u", "real\nname")
+    test.assert_eq(e.err, IRC_ERR_ARG)
+    var f = ircsess.irc_client("n", "u", str.repeat("a", 65))
+    test.assert_eq(f.err, IRC_ERR_ARG)
+    var g = ircsess.irc_client("n", "u", "")
+    test.assert_eq(g.err, IRC_OK)
+    var h = mk()
+    ircsess.irc_set_pass(var h, "a b")
+    test.assert_eq(h.err, IRC_ERR_ARG)
+    var i = mk()
+    ircsess.irc_set_sasl(var i, "", "pw")
+    test.assert_eq(i.err, IRC_ERR_ARG)
+    var j = mk()
+    ircsess.irc_set_sasl(var j, "bob", str.repeat("p", 65))
+    test.assert_eq(j.err, IRC_ERR_ARG)
+    var k = mk()
+    ircsess.irc_set_sasl(var k, "bob", "pw")
+    test.assert_eq(k.err, IRC_OK)
+    test.assert_eq(k.cap_want, ircsess.IRC_CAP_SASL)
+
+@test
+fn connect_reports_the_line_that_did_not_fit()
+    // Room for none of the registration lines, then for some of them.
+    var a = mk()
+    fill(var a, 1024)
+    test.assert_eq(ircsess.irc_connect(var a), IRC_ERR_FULL)
+    var b = mk()
+    ircsess.irc_set_pass(var b, "pw")
+    fill(var b, 1024 - 8)
+    test.assert_eq(ircsess.irc_connect(var b), IRC_ERR_FULL)
+    var c = mk()
+    ircsess.irc_set_pass(var c, "pw")
+    ircsess.irc_want_caps(var c, ircsess.IRC_CAP_BATCH)
+    fill(var c, 1024 - 9 - 11)
+    test.assert_eq(ircsess.irc_connect(var c), IRC_ERR_FULL)
+    var d = mk()
+    fill(var d, 1024 - 9)
+    test.assert_eq(ircsess.irc_connect(var d), IRC_ERR_FULL)
+    var e = mk()
+    fill(var e, 1024 - 10 - 24)
+    test.assert_eq(ircsess.irc_connect(var e), IRC_ERR_FULL)
+    test.assert_eq(e.state, ircsess.IRC_ST_NEW)
+
+@test
+fn the_welcome_completes_registration_and_fixes_the_nick()
+    var c = mk()
+    let _ = ircsess.irc_connect(var c)
+    test.assert_eq(feed(var c, ":s NOTICE * :*** Looking up your hostname"), ircsess.IRC_EV_MSG)
+    test.assert_eq(feed(var c, ":s 001 bobby :Welcome to the network bobby"), ircsess.IRC_EV_REGISTERED)
+    test.assert_eq(c.state, ircsess.IRC_ST_ONLINE)
+    test.assert_eq(c.nick.len(), 5)
+    test.assert_eq(feed(var c, ":s 002 bobby :Your host is s"), ircsess.IRC_EV_MSG)
+    // A welcome with a nick too long to keep leaves the old one.
+    var d = mk()
+    let _ = ircsess.irc_connect(var d)
+    test.assert_eq(feed(var d, ":s 001 " + str.repeat("n", 70) + " :Welcome"), ircsess.IRC_EV_REGISTERED)
+    test.assert_eq(d.nick.len(), 3)
+
+@test
+fn the_005_line_is_read_into_the_support_table()
+    var c = online()
+    test.assert_eq(feed(var c, ":s 005 bob NICKLEN=30 PREFIX=(qov)~@+ :are supported"), ircsess.IRC_EV_ISUPPORT)
+    test.assert_eq(c.isup.nicklen, 30)
+
+@test
+fn a_nick_in_use_is_answered_with_a_longer_one_and_then_with_digits()
+    var c = ircsess.irc_client("bob", "bob", "Bob")
+    let _ = ircsess.irc_connect(var c)
+    let _ = out(var c)
+    test.assert_eq(feed(var c, ":s 433 * bob :Nickname is already in use"), ircsess.IRC_EV_NICK_RETRY)
+    test.assert_eq(out(var c), "NICK bob_\r\n")
+    for _i in 0..5
+        let _ = feed(var c, ":s 433 * bob_ :Nickname is already in use")
+    test.assert_eq(c.nick.len(), 9)
+    test.assert_eq(c.nick_tries, 6)
+    let _ = out(var c)
+    test.assert_eq(feed(var c, ":s 433 * x :in use"), ircsess.IRC_EV_NICK_RETRY)
+    test.assert_eq(out(var c), "NICK bob_____7\r\n")
+    test.assert_eq(feed(var c, ":s 433 * x :in use"), ircsess.IRC_EV_NICK_RETRY)
+    test.assert_eq(out(var c), "NICK bob_____8\r\n")
+    test.assert_eq(feed(var c, ":s 433 * x :in use"), ircsess.IRC_EV_NICK_RETRY)
+    test.assert_eq(out(var c), "NICK bob_____9\r\n")
+    // The tenth is passed on; nothing is sent.
+    test.assert_eq(feed(var c, ":s 433 * x :in use"), ircsess.IRC_EV_MSG)
+    test.assert_eq(out(var c), "")
+    // After registration a 433 is the reply to the caller's own NICK.
+    var d = online()
+    test.assert_eq(feed(var d, ":s 433 bob robert :in use"), ircsess.IRC_EV_MSG)
+    test.assert_eq(out(var d), "")
+
+@test
+fn the_longest_nick_is_taken_from_the_005_line()
+    var c = ircsess.irc_client("bob", "bob", "Bob")
+    let _ = ircsess.irc_connect(var c)
+    let _ = out(var c)
+    test.assert_eq(feed(var c, ":s 005 * NICKLEN=4 :are supported"), ircsess.IRC_EV_ISUPPORT)
+    test.assert_eq(feed(var c, ":s 433 * bob :in use"), ircsess.IRC_EV_NICK_RETRY)
+    test.assert_eq(out(var c), "NICK bob_\r\n")
+    test.assert_eq(feed(var c, ":s 433 * bob_ :in use"), ircsess.IRC_EV_NICK_RETRY)
+    test.assert_eq(out(var c), "NICK bob2\r\n")
+
+@test
+fn ping_is_answered_with_pong_and_the_token()
+    var c = online()
+    test.assert_eq(feed(var c, "PING :irc.example.com"), ircsess.IRC_EV_PING)
+    test.assert_eq(out(var c), "PONG :irc.example.com\r\n")
+    test.assert_eq(feed(var c, "PING"), ircsess.IRC_EV_PING)
+    test.assert_eq(out(var c), "PONG :\r\n")
+    test.assert_eq(feed(var c, ":s PONG s :t1"), ircsess.IRC_EV_MSG)
+
+@test
+fn a_server_error_closes_the_session()
+    var c = online()
+    test.assert_eq(feed(var c, "ERROR :Closing Link: bob (Quit)"), ircsess.IRC_EV_CLOSED)
+    test.assert_eq(c.state, ircsess.IRC_ST_CLOSED)
+
+@test
+fn a_line_that_cannot_be_read_is_reported_and_the_next_is_read()
+    var c = online()
+    test.assert_eq(feed(var c, "A\rB"), ircsess.IRC_EV_ERROR)
+    test.assert_eq(c.rx.err, IRC_ERR_BYTE)
+    test.assert_eq(feed(var c, "PING :x"), ircsess.IRC_EV_PING)
+    test.assert_eq(ircsess.irc_rx_byte(var c, 'P'), ircsess.IRC_EV_NONE)
+
+@test
+fn the_nick_follows_a_nick_change_of_its_own()
+    var c = online()
+    test.assert_eq(feed(var c, ":other!u@h NICK :bob"), ircsess.IRC_EV_MSG)
+    test.assert_eq(c.nick.len(), 3)
+    test.assert_eq(feed(var c, ":Bob!u@h NICK :robert"), ircsess.IRC_EV_MSG)
+    test.assert_eq(c.nick.len(), 6)
+    test.assert_eq(feed(var c, ":robert!u@h NICK :" + str.repeat("n", 70)), ircsess.IRC_EV_MSG)
+    test.assert_eq(c.nick.len(), 6)
+    // A NICK with no prefix, or with two parameters, is not ours.
+    test.assert_eq(feed(var c, "NICK :x"), ircsess.IRC_EV_MSG)
+    test.assert_eq(feed(var c, ":robert!u@h NICK a b"), ircsess.IRC_EV_MSG)
+    test.assert_eq(c.nick.len(), 6)
+
+@test
+fn offered_capabilities_that_were_asked_for_are_requested_in_one_line()
+    var c = mk()
+    ircsess.irc_want_caps(var c, ircsess.IRC_CAP_SERVER_TIME + ircsess.IRC_CAP_MESSAGE_TAGS + ircsess.IRC_CAP_BATCH)
+    let _ = ircsess.irc_connect(var c)
+    let _ = out(var c)
+    // The reply to LS is in two lines; the first ends in `*`.
+    test.assert_eq(feed(var c, ":s CAP * LS * :multi-prefix server-time"), ircsess.IRC_EV_CAP)
+    test.assert_eq(out(var c), "")
+    test.assert_eq(feed(var c, ":s CAP * LS :message-tags away-notify unknown=1 draft/x"), ircsess.IRC_EV_CAP)
+    test.assert_eq(out(var c), "CAP REQ :server-time message-tags\r\n")
+    test.assert_eq(c.cap_offered, ircsess.IRC_CAP_MULTI_PREFIX + ircsess.IRC_CAP_SERVER_TIME
+        + ircsess.IRC_CAP_MESSAGE_TAGS + ircsess.IRC_CAP_AWAY_NOTIFY)
+    test.assert_eq(feed(var c, ":s CAP bob ACK :server-time message-tags"), ircsess.IRC_EV_CAP)
+    test.assert_eq(out(var c), "CAP END\r\n")
+    test.assert_eq(c.cap_on, ircsess.IRC_CAP_SERVER_TIME + ircsess.IRC_CAP_MESSAGE_TAGS)
+    test.assert_eq(feed(var c, ":s 001 bob :Welcome"), ircsess.IRC_EV_REGISTERED)
+
+@test
+fn nothing_to_ask_for_ends_the_negotiation_at_once()
+    var c = mk()
+    ircsess.irc_want_caps(var c, ircsess.IRC_CAP_BATCH)
+    let _ = ircsess.irc_connect(var c)
+    let _ = out(var c)
+    test.assert_eq(feed(var c, ":s CAP * LS :multi-prefix"), ircsess.IRC_EV_CAP)
+    test.assert_eq(out(var c), "CAP END\r\n")
+    // Only once.
+    test.assert_eq(feed(var c, ":s CAP * LS :multi-prefix"), ircsess.IRC_EV_CAP)
+    test.assert_eq(out(var c), "")
+
+@test
+fn a_nak_ends_the_negotiation()
+    var c = mk()
+    ircsess.irc_want_caps(var c, ircsess.IRC_CAP_BATCH)
+    let _ = ircsess.irc_connect(var c)
+    let _ = out(var c)
+    let _ = feed(var c, ":s CAP * LS :batch")
+    test.assert_eq(out(var c), "CAP REQ :batch\r\n")
+    test.assert_eq(c.cap_req_pending, true)
+    test.assert_eq(feed(var c, ":s CAP bob NAK :batch"), ircsess.IRC_EV_CAP)
+    test.assert_eq(c.cap_req_pending, false)
+    test.assert_eq(out(var c), "CAP END\r\n")
+    test.assert_eq(c.cap_on, 0)
+
+@test
+fn sasl_plain_logs_in_and_then_ends_the_negotiation()
+    var c = mk()
+    ircsess.irc_set_sasl(var c, "jilles", "sesame")
+    let _ = ircsess.irc_connect(var c)
+    test.assert_eq(out(var c), "CAP LS 302\r\nNICK bob\r\nUSER bob 0 * :Bob Jones\r\n")
+    let _ = feed(var c, ":s CAP * LS :multi-prefix sasl=PLAIN,EXTERNAL")
+    test.assert_eq(out(var c), "CAP REQ :sasl\r\n")
+    let _ = feed(var c, ":s CAP bob ACK :sasl")
+    test.assert_eq(out(var c), "AUTHENTICATE PLAIN\r\n")
+    test.assert_eq(c.sasl_wait, true)
+    test.assert_eq(feed(var c, "AUTHENTICATE +"), ircsess.IRC_EV_MSG)
+    test.assert_eq(out(var c), "AUTHENTICATE AGppbGxlcwBzZXNhbWU=\r\n")
+    test.assert_eq(c.sasl_wait, false)
+    test.assert_eq(feed(var c, ":s 900 bob bob!u@h jilles :You are now logged in as jilles"), ircsess.IRC_EV_MSG)
+    test.assert_eq(feed(var c, ":s 903 bob :SASL authentication successful"), ircsess.IRC_EV_SASL_OK)
+    test.assert_eq(out(var c), "CAP END\r\n")
+
+fn sasl_client() -> IrcClient
+    var c = mk()
+    ircsess.irc_set_sasl(var c, "jilles", "sesame")
+    let _ = ircsess.irc_connect(var c)
+    let _ = out(var c)
+    c
+
+@test
+fn sasl_that_does_not_list_plain_is_not_requested()
+    var c = sasl_client()
+    let _ = feed(var c, ":s CAP * LS :sasl=EXTERNAL,SCRAM-SHA-256")
+    test.assert_eq(out(var c), "CAP END\r\n")
+    var d = sasl_client()
+    let _ = feed(var d, ":s CAP * LS :sasl=SCRAM,PLAIN")
+    test.assert_eq(out(var d), "CAP REQ :sasl\r\n")
+    // The 3.1 form names `sasl` with no value, which allows PLAIN.
+    var e = sasl_client()
+    let _ = feed(var e, ":s CAP * LS :sasl")
+    test.assert_eq(out(var e), "CAP REQ :sasl\r\n")
+
+@test
+fn a_failed_login_ends_the_negotiation_and_is_reported()
+    var c = sasl_client()
+    let _ = feed(var c, ":s CAP * LS :sasl")
+    let _ = feed(var c, ":s CAP bob ACK :sasl")
+    let _ = out(var c)
+    let _ = feed(var c, "AUTHENTICATE +")
+    let _ = out(var c)
+    test.assert_eq(feed(var c, ":s 904 bob :SASL authentication failed"), ircsess.IRC_EV_SASL_FAIL)
+    test.assert_eq(out(var c), "CAP END\r\n")
+    var d = sasl_client()
+    let _ = feed(var d, ":s CAP * LS :sasl")
+    let _ = feed(var d, ":s CAP bob ACK :sasl")
+    let _ = out(var d)
+    test.assert_eq(feed(var d, ":s 907 bob :You have already authenticated"), ircsess.IRC_EV_SASL_FAIL)
+    test.assert_eq(d.sasl_wait, false)
+    test.assert_eq(out(var d), "CAP END\r\n")
+
+@test
+fn authenticate_is_answered_only_when_it_was_asked_for()
+    var c = sasl_client()
+    test.assert_eq(feed(var c, "AUTHENTICATE +"), ircsess.IRC_EV_MSG)
+    test.assert_eq(out(var c), "")
+    let _ = feed(var c, ":s CAP * LS :sasl")
+    let _ = feed(var c, ":s CAP bob ACK :sasl")
+    let _ = out(var c)
+    test.assert_eq(feed(var c, "AUTHENTICATE abc"), ircsess.IRC_EV_MSG)
+    test.assert_eq(c.sasl_wait, true)
+    test.assert_eq(out(var c), "")
+
+@test
+fn an_ack_without_sasl_credentials_ends_the_negotiation()
+    var c = mk()
+    ircsess.irc_want_caps(var c, ircsess.IRC_CAP_SASL)
+    let _ = ircsess.irc_connect(var c)
+    let _ = out(var c)
+    let _ = feed(var c, ":s CAP * LS :sasl")
+    test.assert_eq(out(var c), "CAP REQ :sasl\r\n")
+    let _ = feed(var c, ":s CAP bob ACK :sasl")
+    test.assert_eq(out(var c), "CAP END\r\n")
+
+@test
+fn cap_new_and_del_change_what_is_offered_and_in_force()
+    var c = online()
+    test.assert_eq(feed(var c, ":s CAP bob NEW :batch away-notify"), ircsess.IRC_EV_CAP)
+    test.assert_eq(c.cap_offered, ircsess.IRC_CAP_BATCH + ircsess.IRC_CAP_AWAY_NOTIFY)
+    test.assert_eq(feed(var c, ":s CAP bob ACK :batch"), ircsess.IRC_EV_CAP)
+    test.assert_eq(c.cap_on, ircsess.IRC_CAP_BATCH)
+    test.assert_eq(feed(var c, ":s CAP bob ACK :-batch away-notify"), ircsess.IRC_EV_CAP)
+    test.assert_eq(c.cap_on, ircsess.IRC_CAP_AWAY_NOTIFY)
+    test.assert_eq(feed(var c, ":s CAP bob DEL :away-notify"), ircsess.IRC_EV_CAP)
+    test.assert_eq(c.cap_offered, ircsess.IRC_CAP_BATCH)
+    test.assert_eq(c.cap_on, 0)
+    // Nothing is sent after registration.
+    test.assert_eq(out(var c), "")
+    test.assert_eq(feed(var c, ":s CAP bob NAK :batch"), ircsess.IRC_EV_CAP)
+    test.assert_eq(feed(var c, ":s CAP bob WHAT :batch"), ircsess.IRC_EV_CAP)
+    test.assert_eq(out(var c), "")
+
+@test
+fn every_capability_has_a_name_and_a_bit()
+    var c = mk()
+    ircsess.irc_want_caps(var c, 65535)
+    let _ = ircsess.irc_connect(var c)
+    let _ = out(var c)
+    let _ = feed(var c, ":s CAP * LS :multi-prefix away-notify account-notify account-tag server-time message-tags echo-message batch extended-join sasl cap-notify userhost-in-names invite-notify chghost setname labeled-response")
+    test.assert_eq(c.cap_offered, 65535)
+    test.assert_eq(out(var c), "CAP REQ :multi-prefix away-notify account-notify account-tag server-time message-tags echo-message batch extended-join sasl cap-notify userhost-in-names invite-notify chghost setname labeled-response\r\n")
+    test.assert_eq(ircsess.IRC_CAP_COUNT, 16)
+
+@test
+fn a_request_that_cannot_be_queued_ends_the_negotiation_instead()
+    var c = mk()
+    ircsess.irc_want_caps(var c, ircsess.IRC_CAP_BATCH)
+    let _ = ircsess.irc_connect(var c)
+    let _ = out(var c)
+    fill(var c, 1024)
+    let _ = feed(var c, ":s CAP * LS :batch")
+    test.assert_eq(c.cap_req_pending, false)
+    test.assert_eq(c.cap_end_sent, true)
+    // The same for AUTHENTICATE PLAIN after the ACK.
+    var d = sasl_client()
+    let _ = feed(var d, ":s CAP * LS :sasl")
+    fill(var d, 1024)
+    let _ = feed(var d, ":s CAP bob ACK :sasl")
+    test.assert_eq(d.sasl_wait, false)
+    test.assert_eq(d.cap_end_sent, true)
+
+@test
+fn commands_are_queued_as_lines()
+    var c = online()
+    test.assert_eq(ircsess.irc_join(var c, "#novo", ""), 0)
+    test.assert_eq(ircsess.irc_join(var c, "#secret", "key"), 0)
+    test.assert_eq(ircsess.irc_part(var c, "#novo", ""), 0)
+    test.assert_eq(ircsess.irc_part(var c, "#secret", "see you"), 0)
+    test.assert_eq(ircsess.irc_privmsg(var c, "#novo", "hello there"), 0)
+    test.assert_eq(ircsess.irc_notice(var c, "alice", "hi"), 0)
+    test.assert_eq(ircsess.irc_topic_query(var c, "#novo"), 0)
+    test.assert_eq(ircsess.irc_topic_set(var c, "#novo", "a new topic"), 0)
+    test.assert_eq(ircsess.irc_names(var c, "#novo"), 0)
+    test.assert_eq(ircsess.irc_nick(var c, "robert"), 0)
+    test.assert_eq(ircsess.irc_ping(var c, "t1"), 0)
+    test.assert_eq(out(var c), "JOIN #novo\r\nJOIN #secret key\r\nPART #novo\r\nPART #secret :see you\r\nPRIVMSG #novo :hello there\r\nNOTICE alice :hi\r\nTOPIC #novo\r\nTOPIC #novo :a new topic\r\nNAMES #novo\r\nNICK robert\r\nPING :t1\r\n")
+    test.assert_eq(ircsess.irc_quit(var c, ""), 0)
+    test.assert_eq(c.state, ircsess.IRC_ST_CLOSED)
+    test.assert_eq(out(var c), "QUIT\r\n")
+    var d = online()
+    test.assert_eq(ircsess.irc_quit(var d, "gone fishing"), 0)
+    test.assert_eq(out(var d), "QUIT :gone fishing\r\n")
+
+@test
+fn commands_from_buffers_and_ctcp()
+    var c = online()
+    var t: IrcText = Vec.new()
+    for b in [104, 105]
+        let _ = t.push(b as u8)
+    test.assert_eq(ircsess.irc_privmsg_bytes(var c, "#novo", var t), 0)
+    test.assert_eq(ircsess.irc_notice_bytes(var c, "alice", var t), 0)
+    test.assert_eq(ircsess.irc_action(var c, "#novo", "waves"), 0)
+    test.assert_eq(ircsess.irc_ctcp_request(var c, "alice", "VERSION", ""), 0)
+    test.assert_eq(ircsess.irc_ctcp_reply(var c, "alice", "PING", "12345"), 0)
+    test.assert_eq(out(var c), "PRIVMSG #novo :hi\r\nNOTICE alice :hi\r\nPRIVMSG #novo :\x01ACTION waves\x01\r\nPRIVMSG alice :\x01VERSION\x01\r\nNOTICE alice :\x01PING 12345\x01\r\n")
+
+@test
+fn a_command_that_cannot_be_sent_leaves_the_queue_as_it_was()
+    var c = online()
+    test.assert_eq(ircsess.irc_privmsg(var c, "a b", "x"), IRC_ERR_ARG)
+    test.assert_eq(ircsess.irc_privmsg(var c, "#c", "x\r\nQUIT"), IRC_ERR_ARG)
+    test.assert_eq(ircsess.irc_privmsg(var c, "#c", str.repeat("x", 500)), IRC_ERR_LONG)
+    test.assert_eq(ircsess.irc_join(var c, "", ""), IRC_ERR_ARG)
+    test.assert_eq(ircsess.irc_ctcp_request(var c, "a", "VERSION", str.repeat("x", 600)), IRC_ERR_LONG)
+    test.assert_eq(ircsess.irc_ctcp_reply(var c, "a", "A B", ""), IRC_ERR_LONG)
+    test.assert_eq(ircsess.irc_pending(var c), 0)
+    test.assert_eq(c.tx.lost, 4)
+    test.assert_eq(ircsess.irc_quit(var c, "x\ny"), IRC_ERR_ARG)
+    test.assert_eq(c.state, ircsess.IRC_ST_ONLINE)
