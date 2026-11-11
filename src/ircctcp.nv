@@ -125,7 +125,7 @@ fn ctcp_encode(cmd: Str, var arg: IrcText, var out: IrcText) -> Bool []
 //
 // fn main() [io]
 //     var out: ircwire.IrcText = Vec.new()
-//     println("${ircctcp.ctcp_encode_str("PING", "123", var out)} ${out.len()}")   // true 7
+//     println("${ircctcp.ctcp_encode_str("PING", "123", var out)} ${out.len()}")   // true 10
 // ```
 pub @tier(embedded)
 @no_alloc

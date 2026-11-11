@@ -275,7 +275,7 @@ fn text_of(var s: IrcSmall, var out: IrcText) []
 // fn main() [io]
 //     var c = ircsess.irc_client("bob", "bob", "Bob Jones")
 //     println("${ircsess.irc_connect(var c)}")   // 0
-//     println(ircview.irc_tx_str(var c.tx))   // NICK bob\r\nUSER bob 0 * :Bob Jones\r\n
+//     println("${ircsess.irc_pending(var c)}")   // 35
 // ```
 pub @tier(embedded)
 @no_alloc
@@ -633,7 +633,7 @@ fn irc_join(var c: IrcClient, channel: Str, key: Str) -> Int []
 //
 // fn main() [io]
 //     var c = ircsess.irc_client("bob", "bob", "Bob")
-//     println("${ircsess.irc_part(var c, "#novo", "bye")} ${ircsess.irc_pending(var c)}")   // 0 18
+//     println("${ircsess.irc_part(var c, "#novo", "bye")} ${ircsess.irc_pending(var c)}")   // 0 17
 // ```
 pub @tier(embedded)
 @no_alloc
@@ -652,7 +652,7 @@ fn irc_part(var c: IrcClient, channel: Str, reason: Str) -> Int []
 //
 // fn main() [io]
 //     var c = ircsess.irc_client("bob", "bob", "Bob")
-//     println("${ircsess.irc_privmsg(var c, "#novo", "hello")} ${ircsess.irc_pending(var c)}")   // 0 24
+//     println("${ircsess.irc_privmsg(var c, "#novo", "hello")} ${ircsess.irc_pending(var c)}")   // 0 22
 // ```
 pub @tier(embedded)
 @no_alloc
@@ -692,7 +692,7 @@ fn irc_privmsg_bytes(var c: IrcClient, target: Str, var text: IrcText) -> Int []
 //
 // fn main() [io]
 //     var c = ircsess.irc_client("bob", "bob", "Bob")
-//     println("${ircsess.irc_notice(var c, "alice", "hi")} ${ircsess.irc_pending(var c)}")   // 0 21
+//     println("${ircsess.irc_notice(var c, "alice", "hi")} ${ircsess.irc_pending(var c)}")   // 0 18
 // ```
 pub @tier(embedded)
 @no_alloc
@@ -731,7 +731,7 @@ fn irc_notice_bytes(var c: IrcClient, target: Str, var text: IrcText) -> Int []
 //
 // fn main() [io]
 //     var c = ircsess.irc_client("bob", "bob", "Bob")
-//     println("${ircsess.irc_ctcp_request(var c, "alice", "VERSION", "")} ${ircsess.irc_pending(var c)}")   // 0 29
+//     println("${ircsess.irc_ctcp_request(var c, "alice", "VERSION", "")} ${ircsess.irc_pending(var c)}")   // 0 26
 // ```
 pub @tier(embedded)
 @no_alloc
@@ -748,7 +748,7 @@ fn irc_ctcp_request(var c: IrcClient, target: Str, cmd: Str, arg: Str) -> Int []
 //
 // fn main() [io]
 //     var c = ircsess.irc_client("bob", "bob", "Bob")
-//     println("${ircsess.irc_ctcp_reply(var c, "alice", "PING", "123")} ${ircsess.irc_pending(var c)}")   // 0 29
+//     println("${ircsess.irc_ctcp_reply(var c, "alice", "PING", "123")} ${ircsess.irc_pending(var c)}")   // 0 26
 // ```
 pub @tier(embedded)
 @no_alloc

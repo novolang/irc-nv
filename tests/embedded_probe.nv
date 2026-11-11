@@ -1,11 +1,244 @@
-use ircx
+// tests/embedded_probe.nv — this package's device claim, as a program that
+// either builds for a Cortex-M or does not.
+//
+// THE CONSUMER IS AN IRC STATUS BOT ON A MICROCONTROLLER: a board with a
+// UART to a modem or a network bridge that logs in to a channel, reads what
+// the channel says, and answers `!ping` as a NOTICE.  No heap is needed for
+// any of it: every module of the package except `ircview` (the `Str` face
+// for a host) is `@tier(embedded)` and allocates nothing.
+//
+// The self-test plays the server in memory, feeding the client the lines a
+// server sends.  What it checks, with the number of checks each adds:
+//
+//   - registration: NICK and USER go out, the 433 is answered with a new
+//     nick, the 001 is read, and the session is online (4)
+//   - a tagged line with a prefix is read: the tag, the nick, the host, the
+//     command and the trailing parameter (4)
+//   - the 005 line sets the nick length, and the mode string `+ov-l` of a
+//     MODE message is walked with the arguments it takes (3)
+//   - PING is answered with PONG, and a nick is compared under rfc1459 (2)
+//   - a CTCP ACTION goes out and is read back unquoted (2)
+//   - SASL PLAIN's base64 and a negotiation are right (2)
+//   - the arena was asked for no bytes while it ran (1)
+//
+// The score is the sum, and a device that disagrees with the host prints how
+// many it lost.  After the self-test the firmware runs the bot: it logs in
+// over the UART, joins `#novo`, and answers `!ping`.
+
+use std.str
+use ircctcp
+use ircmap
+use ircmode
+use ircsasl
+use ircsess
+use ircsupport
+use ircwire
+
+// Give the client a line from the server with its CRLF, and answer the event
+// of the LF.
+@tier(embedded)
+@no_alloc
+fn feed(var c: IrcClient, line: Str) -> Int []
+    for k in 0..str.len(line)
+        let _ = ircsess.irc_rx_byte(var c, str.byte_at_or(line, k, 0))
+    let _ = ircsess.irc_rx_byte(var c, 13)
+    ircsess.irc_rx_byte(var c, 10)
+
+// Take every queued octet, and answer how many there were.
+@tier(embedded)
+@no_alloc
+fn drain(var c: IrcClient) -> Int []
+    var n = 0
+    for _i in 0..IRC_OUT_CAP
+        if ircsess.irc_next(var c) >= 0
+            n = n + 1
+    n
+
+// Registration with a nick in use: four checks.
+@tier(embedded)
+@no_alloc
+fn register_score(var c: IrcClient) -> Int []
+    var n = 0
+    if ircsess.irc_connect(var c) == IRC_OK and ircsess.irc_pending(var c) == 11 + 32
+        n = n + 1
+    let _ = drain(var c)
+    if feed(var c, ":s 433 * novo :Nickname is already in use") == ircsess.IRC_EV_NICK_RETRY
+        n = n + 1
+    if ircsess.irc_pending(var c) == 12
+        n = n + 1
+    let _ = drain(var c)
+    if feed(var c, ":s 001 novo_ :Welcome") == ircsess.IRC_EV_REGISTERED and c.state == ircsess.IRC_ST_ONLINE
+        n = n + 1
+    n
+
+// A tagged line is read: four checks.
+@tier(embedded)
+@no_alloc
+fn read_score(var c: IrcClient) -> Int []
+    var n = 0
+    let ev = feed(var c, "@time=2026-11-11T12:00:00.000Z :alice!al@host.example PRIVMSG #novo :!ping now")
+    var value: IrcText = Vec.new()
+    if ev == ircsess.IRC_EV_MSG and ircwire.irc_tag_find(var c.rx, "time", var value) == 24
+        n = n + 1
+    var nick: IrcText = Vec.new()
+    var host: IrcText = Vec.new()
+    if ircwire.irc_nick_into(var c.rx, var nick) and ircwire.irc_host_into(var c.rx, var host)
+        if nick.len() == 5 and host.len() == 12
+            n = n + 1
+    if ircwire.irc_cmd_is(var c.rx, "PRIVMSG") and ircwire.irc_param_is(var c.rx, 0, "#novo")
+        n = n + 1
+    if ircwire.irc_param_is(var c.rx, 1, "!ping now")
+        n = n + 1
+    n
+
+// The 005 line and a mode string: three checks.
+@tier(embedded)
+@no_alloc
+fn modes_score(var c: IrcClient) -> Int []
+    var n = 0
+    let _ = feed(var c, ":s 005 novo_ NICKLEN=30 PREFIX=(ov)@+ CHANMODES=b,k,l,imnpst :are supported")
+    if c.isup.nicklen == 30
+        n = n + 1
+    let _ = feed(var c, ":alice!al@host.example MODE #novo +ov-l bob carol")
+    var w = ircmode.irc_modes_begin(1, false)
+    var changes = 0
+    var args = 0
+    for _i in 0..8
+        if ircmode.irc_modes_next(var w, var c.rx, var c.isup) == 1
+            changes = changes + 1
+            if w.arg >= 0
+                args = args + 1
+    if changes == 3
+        n = n + 1
+    if args == 2
+        n = n + 1
+    n
+
+// PING and the case mapping: two checks.
+@tier(embedded)
+@no_alloc
+fn keep_score(var c: IrcClient) -> Int []
+    var n = 0
+    if feed(var c, "PING :irc.example.com") == ircsess.IRC_EV_PING and ircsess.irc_pending(var c) == 23
+        n = n + 1
+    let _ = drain(var c)
+    var a: IrcText = Vec.new()
+    var b: IrcText = Vec.new()
+    for k in 0..str.len("Nick[]")
+        let _ = a.push(str.byte_at_or("Nick[]", k, 0) as u8)
+        let _ = b.push(str.byte_at_or("nick{}", k, 0) as u8)
+    if ircmap.irc_names_equal(var a, var b, ircmap.IRC_CM_RFC1459)
+        n = n + 1
+    n
+
+// CTCP: two checks.
+@tier(embedded)
+@no_alloc
+fn ctcp_score() -> Int []
+    var n = 0
+    var out: IrcText = Vec.new()
+    if ircctcp.ctcp_action("waves\x01", var out) and out.len() == 16
+        n = n + 1
+    var cmd: IrcText = Vec.new()
+    var arg: IrcText = Vec.new()
+    if ircctcp.ctcp_decode(var out, var cmd, var arg) and arg.len() == 6 and ircctcp.ctcp_kind(var cmd) == ircctcp.CTCP_ACTION
+        n = n + 1
+    n
+
+// SASL: two checks.
+@tier(embedded)
+@no_alloc
+fn sasl_score() -> Int []
+    var n = 0
+    var msg: IrcText = Vec.new()
+    var b64: IrcText = Vec.new()
+    if ircsasl.irc_sasl_plain("", "jilles", "sesame", var msg) and ircsasl.irc_base64(var msg, var b64)
+        if b64.len() == 20 and (b64[0] as Int) == 'A'
+            n = n + 1
+    var d = ircsess.irc_client("bob", "bob", "Bob")
+    ircsess.irc_set_sasl(var d, "jilles", "sesame")
+    let _ = ircsess.irc_connect(var d)
+    let _ = drain(var d)
+    let _ = feed(var d, ":s CAP * LS :sasl=PLAIN")
+    let _ = feed(var d, ":s CAP bob ACK :sasl")
+    let _ = drain(var d)
+    let _ = feed(var d, "AUTHENTICATE +")
+    if ircsess.irc_pending(var d) == 35
+        n = n + 1
+    n
+
+// Every answer the probe checks, in the frame, with the arena counted.
+@tier(rt)
+fn selftest(var parts: Vec[Int; 7]) -> Int [hw]
+    let h0 = core.rt.heap_alloced()
+    var c = ircsess.irc_client("novo", "novo", "Novo on a board")
+    let a = register_score(var c)
+    let b = read_score(var c)
+    let d = modes_score(var c)
+    let e = keep_score(var c)
+    let f = ctcp_score()
+    let g = sasl_score()
+    var h = 0
+    if core.rt.heap_alloced() == h0
+        h = 1
+    parts.clear()
+    let _ = parts.push(a)
+    let _ = parts.push(b)
+    let _ = parts.push(d)
+    let _ = parts.push(e)
+    let _ = parts.push(f)
+    let _ = parts.push(g)
+    let _ = parts.push(h)
+    a + b + d + e + f + g + h
+
+// Send the octets the client has queued to the UART.
+@tier(rt)
+fn flush(var c: IrcClient) [hw]
+    for _i in 0..IRC_OUT_CAP
+        let b = ircsess.irc_next(var c)
+        if b >= 0
+            hal.uart.write_byte(b)
 
 @tier(rt)
 fn main() [hw]
     bsp.board.init()
-    var b: IrcBuf = Vec.new()
-    let _ = b.push(65 as u8)
-    if ircx.eq_lit(b, "A")
+    // 18 is the number of checks in the parts above.  The count is printed
+    // on a failure rather than only compared, so a device that disagrees
+    // with the host says how many it lost.
+    var parts: Vec[Int; 7] = Vec.new()
+    let n = selftest(var parts)
+    if n == 18
         hal.uart.write("PASS: irc-embedded\n")
+    else
+        hal.uart.write("FAIL: irc-embedded register=")
+        hal.uart.write(str.from_int(parts[0]))
+        hal.uart.write(" read=")
+        hal.uart.write(str.from_int(parts[1]))
+        hal.uart.write(" modes=")
+        hal.uart.write(str.from_int(parts[2]))
+        hal.uart.write(" keep=")
+        hal.uart.write(str.from_int(parts[3]))
+        hal.uart.write(" ctcp=")
+        hal.uart.write(str.from_int(parts[4]))
+        hal.uart.write(" sasl=")
+        hal.uart.write(str.from_int(parts[5]))
+        hal.uart.write(" arena=")
+        hal.uart.write(str.from_int(parts[6]))
+        hal.uart.write("\n")
+    // The bot: log in over the UART, join the channel at the welcome, and
+    // answer `!ping` with a NOTICE.
+    var c = ircsess.irc_client("novobot", "novobot", "Novo on a board")
+    let _ = ircsess.irc_connect(var c)
+    flush(var c)
     loop
-        hal.timer.delay_ms(1000)
+        let b = hal.uart.try_read_byte()
+        if b >= 0
+            let ev = ircsess.irc_rx_byte(var c, b)
+            if ev == ircsess.IRC_EV_REGISTERED
+                let _ = ircsess.irc_join(var c, "#novo", "")
+            elif ev == ircsess.IRC_EV_MSG and ircwire.irc_cmd_is(var c.rx, "PRIVMSG")
+                if ircwire.irc_param_is(var c.rx, 1, "!ping")
+                    let _ = ircsess.irc_notice(var c, "#novo", "pong")
+            flush(var c)
+        else
+            hal.timer.delay_ms(1)

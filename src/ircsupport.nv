@@ -314,7 +314,7 @@ fn irc_support_read(var s: IrcSupport, var m: IrcMsg) -> Int []
 // use ircsupport
 //
 // fn main() [io]
-//     let s = ircsupport.irc_support_new()
+//     var s = ircsupport.irc_support_new()
 //     println("${ircsupport.irc_mode_kind(var s, 98)} ${ircsupport.irc_mode_kind(var s, 107)}")   // 0 1
 // ```
 pub @tier(embedded)
@@ -361,7 +361,7 @@ fn irc_mode_has_arg(kind: Int, adding: Bool) -> Bool []
 // use ircsupport
 //
 // fn main() [io]
-//     let s = ircsupport.irc_support_new()
+//     var s = ircsupport.irc_support_new()
 //     println("${ircsupport.irc_prefix_char(var s, 111)}")   // 64
 // ```
 pub @tier(embedded)
@@ -379,7 +379,7 @@ fn irc_prefix_char(var s: IrcSupport, mode: Int) -> Int []
 // use ircsupport
 //
 // fn main() [io]
-//     let s = ircsupport.irc_support_new()
+//     var s = ircsupport.irc_support_new()
 //     println("${ircsupport.irc_prefix_mode(var s, 64)}")   // 111
 // ```
 pub @tier(embedded)
@@ -396,7 +396,7 @@ fn irc_prefix_mode(var s: IrcSupport, c: Int) -> Int []
 // use ircsupport
 //
 // fn main() [io]
-//     let s = ircsupport.irc_support_new()
+//     var s = ircsupport.irc_support_new()
 //     println("${ircsupport.irc_is_channel(var s, 35)} ${ircsupport.irc_is_channel(var s, 97)}")   // true false
 // ```
 pub @tier(embedded)

@@ -175,7 +175,7 @@ fn irc_msg_new() -> IrcMsg []
 // use ircwire
 //
 // fn main() [io]
-//     let t = ircwire.irc_tx_new()
+//     var t = ircwire.irc_tx_new()
 //     println("${ircwire.irc_tx_pending(var t)}")   // 0
 // ```
 pub @tier(embedded)
@@ -898,7 +898,7 @@ fn irc_tx_begin(var t: IrcTx) []
 //     ircwire.irc_tx_begin(var t)
 //     ircwire.irc_tx_tag(var t, "+draft/reply", "a b")
 //     ircwire.irc_tx_cmd(var t, "TAGMSG")
-//     println("${ircwire.irc_tx_end(var t)} ${ircwire.irc_tx_pending(var t)}")   // 0 29
+//     println("${ircwire.irc_tx_end(var t)} ${ircwire.irc_tx_pending(var t)}")   // 0 27
 // ```
 pub @tier(embedded)
 @no_alloc
@@ -1140,7 +1140,7 @@ fn irc_tx_end(var t: IrcTx) -> Int []
 // use ircwire
 //
 // fn main() [io]
-//     let t = ircwire.irc_tx_new()
+//     var t = ircwire.irc_tx_new()
 //     println("${ircwire.irc_tx_pending(var t)}")   // 0
 // ```
 pub @tier(embedded)
