@@ -95,7 +95,12 @@ fn split_05()
 
 @test
 fn split_06()
-    split(":coolguy foo bar baz :  asdf quux ", true, "coolguy", "foo", ["bar", "baz", "  asdf quux "], [])
+    split(":coolguy foo bar baz :  asdf quux ",
+        true,
+        "coolguy",
+        "foo",
+        ["bar", "baz", "  asdf quux "],
+        [])
 
 @test
 fn split_07()
@@ -115,7 +120,12 @@ fn split_10()
 
 @test
 fn split_11()
-    split("@a=b\\\\and\\nk;c=72\\s45;d=gh\\:764 foo", false, "", "foo", [], ["a", "b\\and\nk", "c", "72 45", "d", "gh;764"])
+    split("@a=b\\\\and\\nk;c=72\\s45;d=gh\\:764 foo",
+        false,
+        "",
+        "foo",
+        [],
+        ["a", "b\\and\nk", "c", "72 45", "d", "gh;764"])
 
 @test
 fn split_12()
@@ -143,23 +153,48 @@ fn split_17()
 
 @test
 fn split_18()
-    split(":coolguy!ag@net\x035w\x03ork.admin PRIVMSG foo :bar baz", true, "coolguy!ag@net\x035w\x03ork.admin", "PRIVMSG", ["foo", "bar baz"], [])
+    split(":coolguy!ag@net\x035w\x03ork.admin PRIVMSG foo :bar baz",
+        true,
+        "coolguy!ag@net\x035w\x03ork.admin",
+        "PRIVMSG",
+        ["foo", "bar baz"],
+        [])
 
 @test
 fn split_19()
-    split(":coolguy!~ag@n\x02et\x0305w\x0fork.admin PRIVMSG foo :bar baz", true, "coolguy!~ag@n\x02et\x0305w\x0fork.admin", "PRIVMSG", ["foo", "bar baz"], [])
+    split(":coolguy!~ag@n\x02et\x0305w\x0fork.admin PRIVMSG foo :bar baz",
+        true,
+        "coolguy!~ag@n\x02et\x0305w\x0fork.admin",
+        "PRIVMSG",
+        ["foo", "bar baz"],
+        [])
 
 @test
 fn split_20()
-    split("@tag1=value1;tag2;vendor1/tag3=value2;vendor2/tag4= :irc.example.com COMMAND param1 param2 :param3 param3", true, "irc.example.com", "COMMAND", ["param1", "param2", "param3 param3"], ["tag1", "value1", "tag2", "", "vendor1/tag3", "value2", "vendor2/tag4", ""])
+    split("@tag1=value1;tag2;vendor1/tag3=value2;vendor2/tag4= :irc.example.com COMMAND param1 param2 :param3 param3",
+        true,
+        "irc.example.com",
+        "COMMAND",
+        ["param1", "param2", "param3 param3"],
+        ["tag1", "value1", "tag2", "", "vendor1/tag3", "value2", "vendor2/tag4", ""])
 
 @test
 fn split_21()
-    split(":irc.example.com COMMAND param1 param2 :param3 param3", true, "irc.example.com", "COMMAND", ["param1", "param2", "param3 param3"], [])
+    split(":irc.example.com COMMAND param1 param2 :param3 param3",
+        true,
+        "irc.example.com",
+        "COMMAND",
+        ["param1", "param2", "param3 param3"],
+        [])
 
 @test
 fn split_22()
-    split("@tag1=value1;tag2;vendor1/tag3=value2;vendor2/tag4 COMMAND param1 param2 :param3 param3", false, "", "COMMAND", ["param1", "param2", "param3 param3"], ["tag1", "value1", "tag2", "", "vendor1/tag3", "value2", "vendor2/tag4", ""])
+    split("@tag1=value1;tag2;vendor1/tag3=value2;vendor2/tag4 COMMAND param1 param2 :param3 param3",
+        false,
+        "",
+        "COMMAND",
+        ["param1", "param2", "param3 param3"],
+        ["tag1", "value1", "tag2", "", "vendor1/tag3", "value2", "vendor2/tag4", ""])
 
 @test
 fn split_23()
@@ -171,7 +206,12 @@ fn split_24()
 
 @test
 fn split_25()
-    split(":gravel.mozilla.org 432  #momo :Erroneous Nickname: Illegal characters", true, "gravel.mozilla.org", "432", ["#momo", "Erroneous Nickname: Illegal characters"], [])
+    split(":gravel.mozilla.org 432  #momo :Erroneous Nickname: Illegal characters",
+        true,
+        "gravel.mozilla.org",
+        "432",
+        ["#momo", "Erroneous Nickname: Illegal characters"],
+        [])
 
 @test
 fn split_26()
@@ -179,7 +219,12 @@ fn split_26()
 
 @test
 fn split_27()
-    split(":services.esper.net MODE #foo-bar +o foobar  ", true, "services.esper.net", "MODE", ["#foo-bar", "+o", "foobar"], [])
+    split(":services.esper.net MODE #foo-bar +o foobar  ",
+        true,
+        "services.esper.net",
+        "MODE",
+        ["#foo-bar", "+o", "foobar"],
+        [])
 
 @test
 fn split_28()
@@ -195,11 +240,21 @@ fn split_30()
 
 @test
 fn split_31()
-    split("@tag1=1;tag2=3;tag3=4;tag1=5 COMMAND", false, "", "COMMAND", [], ["tag1", "5", "tag2", "3", "tag3", "4"])
+    split("@tag1=1;tag2=3;tag3=4;tag1=5 COMMAND",
+        false,
+        "",
+        "COMMAND",
+        [],
+        ["tag1", "5", "tag2", "3", "tag3", "4"])
 
 @test
 fn split_32()
-    split("@tag1=1;tag2=3;tag3=4;tag1=5;vendor/tag2=8 COMMAND", false, "", "COMMAND", [], ["tag1", "5", "tag2", "3", "tag3", "4", "vendor/tag2", "8"])
+    split("@tag1=1;tag2=3;tag3=4;tag1=5;vendor/tag2=8 COMMAND",
+        false,
+        "",
+        "COMMAND",
+        [],
+        ["tag1", "5", "tag2", "3", "tag3", "4", "vendor/tag2", "8"])
 
 @test
 fn split_33()
@@ -207,7 +262,12 @@ fn split_33()
 
 @test
 fn split_34()
-    split(":SomeOp MODE #channel +oo SomeUser :AnotherUser", true, "SomeOp", "MODE", ["#channel", "+oo", "SomeUser", "AnotherUser"], [])
+    split(":SomeOp MODE #channel +oo SomeUser :AnotherUser",
+        true,
+        "SomeOp",
+        "MODE",
+        ["#channel", "+oo", "SomeUser", "AnotherUser"],
+        [])
 
 @test
 fn join_00()
@@ -223,7 +283,12 @@ fn join_02()
 
 @test
 fn join_03()
-    join([], true, "coolguy", "foo", ["bar", "baz", "asdf"], [":coolguy foo bar baz asdf", ":coolguy foo bar baz :asdf"])
+    join([],
+        true,
+        "coolguy",
+        "foo",
+        ["bar", "baz", "asdf"],
+        [":coolguy foo bar baz asdf", ":coolguy foo bar baz :asdf"])
 
 @test
 fn join_04()
@@ -243,7 +308,12 @@ fn join_07()
 
 @test
 fn join_08()
-    join([], true, "coolguy", "foo", ["bar", "baz", "  asdf quux "], [":coolguy foo bar baz :  asdf quux "])
+    join([],
+        true,
+        "coolguy",
+        "foo",
+        ["bar", "baz", "  asdf quux "],
+        [":coolguy foo bar baz :  asdf quux "])
 
 @test
 fn join_09()
@@ -259,11 +329,21 @@ fn join_11()
 
 @test
 fn join_12()
-    join([], true, "coolguy", "foo", ["b\tar", "baz"], [":coolguy foo b\tar baz", ":coolguy foo b\tar :baz"])
+    join([],
+        true,
+        "coolguy",
+        "foo",
+        ["b\tar", "baz"],
+        [":coolguy foo b\tar baz", ":coolguy foo b\tar :baz"])
 
 @test
 fn join_13()
-    join(["asd", ""], true, "coolguy", "foo", ["bar", "baz", "  "], ["@asd :coolguy foo bar baz :  ", "@asd= :coolguy foo bar baz :  "])
+    join(["asd", ""],
+        true,
+        "coolguy",
+        "foo",
+        ["bar", "baz", "  "],
+        ["@asd :coolguy foo bar baz :  ", "@asd= :coolguy foo bar baz :  "])
 
 @test
 fn join_14()
@@ -271,11 +351,19 @@ fn join_14()
 
 @test
 fn join_15()
-    join(["a", "b\\and\nk", "d", "gh;764"], false, "", "foo", [], ["@a=b\\\\and\\nk;d=gh\\:764 foo", "@d=gh\\:764;a=b\\\\and\\nk foo"])
+    join(["a", "b\\and\nk", "d", "gh;764"],
+        false,
+        "",
+        "foo",
+        [],
+        ["@a=b\\\\and\\nk;d=gh\\:764 foo", "@d=gh\\:764;a=b\\\\and\\nk foo"])
 
 @test
 fn join_16()
-    join(["a", "b\\and\nk", "d", "gh;764"], false, "", "foo", ["par1", "par2"], ["@a=b\\\\and\\nk;d=gh\\:764 foo par1 par2", "@a=b\\\\and\\nk;d=gh\\:764 foo par1 :par2", "@d=gh\\:764;a=b\\\\and\\nk foo par1 par2", "@d=gh\\:764;a=b\\\\and\\nk foo par1 :par2"])
+    join(["a", "b\\and\nk", "d", "gh;764"], false, "", "foo", ["par1", "par2"], ["@a=b\\\\and\\nk;d=gh\\:764 foo par1 par2",
+        "@a=b\\\\and\\nk;d=gh\\:764 foo par1 :par2",
+        "@d=gh\\:764;a=b\\\\and\\nk foo par1 par2",
+        "@d=gh\\:764;a=b\\\\and\\nk foo par1 :par2"])
 
 @test
 fn join_17()

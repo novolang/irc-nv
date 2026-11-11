@@ -51,7 +51,8 @@ fn base64_uses_all_sixty_four_characters()
     for k in 0..48
         let _ = run.push(k as u8)
     test.assert_eq(ircsasl.irc_base64(var run, var out), true)
-    test.assert_eq(ircview.irc_text_str(var out), "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8gISIjJCUmJygpKissLS4v")
+    test.assert_eq(ircview.irc_text_str(var out),
+        "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8gISIjJCUmJygpKissLS4v")
     var big: IrcText = Vec.new()
     for _k in 0..385
         let _ = big.push(65 as u8)

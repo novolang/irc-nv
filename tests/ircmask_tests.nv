@@ -24,19 +24,28 @@ fn check(mask: Str, yes: [Str], no: [Str])
 
 @test
 fn mask_00()
-    check("*@127.0.0.1", ["coolguy!ab@127.0.0.1", "cooldud3!~bc@127.0.0.1"], ["coolguy!ab@127.0.0.5", "cooldud3!~d@124.0.0.1"])
+    check("*@127.0.0.1",
+        ["coolguy!ab@127.0.0.1", "cooldud3!~bc@127.0.0.1"],
+        ["coolguy!ab@127.0.0.5", "cooldud3!~d@124.0.0.1"])
 
 @test
 fn mask_01()
-    check("cool*@*", ["coolguy!ab@127.0.0.1", "cooldud3!~bc@127.0.0.1", "cool132!ab@example.com"], ["koolguy!ab@127.0.0.5", "cooodud3!~d@124.0.0.1"])
+    check("cool*@*",
+        ["coolguy!ab@127.0.0.1", "cooldud3!~bc@127.0.0.1", "cool132!ab@example.com"],
+        ["koolguy!ab@127.0.0.5", "cooodud3!~d@124.0.0.1"])
 
 @test
 fn mask_02()
-    check("cool!*@*", ["cool!guyab@127.0.0.1", "cool!~dudebc@127.0.0.1", "cool!312ab@example.com"], ["coolguy!ab@127.0.0.1", "cooldud3!~bc@127.0.0.1", "koolguy!ab@127.0.0.5", "cooodud3!~d@124.0.0.1"])
+    check("cool!*@*", ["cool!guyab@127.0.0.1", "cool!~dudebc@127.0.0.1", "cool!312ab@example.com"], ["coolguy!ab@127.0.0.1",
+        "cooldud3!~bc@127.0.0.1",
+        "koolguy!ab@127.0.0.5",
+        "cooodud3!~d@124.0.0.1"])
 
 @test
 fn mask_03()
-    check("cool!?username@*", ["cool!ausername@127.0.0.1", "cool!~username@127.0.0.1"], ["cool!username@127.0.0.1"])
+    check("cool!?username@*",
+        ["cool!ausername@127.0.0.1", "cool!~username@127.0.0.1"],
+        ["cool!username@127.0.0.1"])
 
 @test
 fn mask_04()
@@ -44,4 +53,6 @@ fn mask_04()
 
 @test
 fn mask_05()
-    check("cool[guy]!*@*", ["cool[guy]!guy@127.0.0.1", "cool[guy]!a@example.com"], ["coolg!ab@127.0.0.1", "cool[!ac@127.0.1.1"])
+    check("cool[guy]!*@*",
+        ["cool[guy]!guy@127.0.0.1", "cool[guy]!a@example.com"],
+        ["coolg!ab@127.0.0.1", "cool[!ac@127.0.1.1"])

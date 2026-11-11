@@ -31,7 +31,6 @@ use ircmap
 use ircmode
 use ircsasl
 use ircsess
-use ircsupport
 use ircwire
 
 // Give the client a line from the server with its CRLF, and answer the event

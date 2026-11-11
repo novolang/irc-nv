@@ -8,7 +8,6 @@
 
 use std.str
 use std.test
-use ircnum
 use ircsess
 use ircview
 use ircwire
@@ -365,9 +364,11 @@ fn every_capability_has_a_name_and_a_bit()
     ircsess.irc_want_caps(var c, 65535)
     let _ = ircsess.irc_connect(var c)
     let _ = out(var c)
-    let _ = feed(var c, ":s CAP * LS :multi-prefix away-notify account-notify account-tag server-time message-tags echo-message batch extended-join sasl cap-notify userhost-in-names invite-notify chghost setname labeled-response")
+    let _ = feed(var c,
+        ":s CAP * LS :multi-prefix away-notify account-notify account-tag server-time message-tags echo-message batch extended-join sasl cap-notify userhost-in-names invite-notify chghost setname labeled-response")
     test.assert_eq(c.cap_offered, 65535)
-    test.assert_eq(out(var c), "CAP REQ :multi-prefix away-notify account-notify account-tag server-time message-tags echo-message batch extended-join sasl cap-notify userhost-in-names invite-notify chghost setname labeled-response\r\n")
+    test.assert_eq(out(var c),
+        "CAP REQ :multi-prefix away-notify account-notify account-tag server-time message-tags echo-message batch extended-join sasl cap-notify userhost-in-names invite-notify chghost setname labeled-response\r\n")
     test.assert_eq(ircsess.IRC_CAP_COUNT, 16)
 
 @test
@@ -402,7 +403,8 @@ fn commands_are_queued_as_lines()
     test.assert_eq(ircsess.irc_names(var c, "#novo"), 0)
     test.assert_eq(ircsess.irc_nick(var c, "robert"), 0)
     test.assert_eq(ircsess.irc_ping(var c, "t1"), 0)
-    test.assert_eq(out(var c), "JOIN #novo\r\nJOIN #secret key\r\nPART #novo\r\nPART #secret :see you\r\nPRIVMSG #novo :hello there\r\nNOTICE alice :hi\r\nTOPIC #novo\r\nTOPIC #novo :a new topic\r\nNAMES #novo\r\nNICK robert\r\nPING :t1\r\n")
+    test.assert_eq(out(var c),
+        "JOIN #novo\r\nJOIN #secret key\r\nPART #novo\r\nPART #secret :see you\r\nPRIVMSG #novo :hello there\r\nNOTICE alice :hi\r\nTOPIC #novo\r\nTOPIC #novo :a new topic\r\nNAMES #novo\r\nNICK robert\r\nPING :t1\r\n")
     test.assert_eq(ircsess.irc_quit(var c, ""), 0)
     test.assert_eq(c.state, ircsess.IRC_ST_CLOSED)
     test.assert_eq(out(var c), "QUIT\r\n")
@@ -421,7 +423,8 @@ fn commands_from_buffers_and_ctcp()
     test.assert_eq(ircsess.irc_action(var c, "#novo", "waves"), 0)
     test.assert_eq(ircsess.irc_ctcp_request(var c, "alice", "VERSION", ""), 0)
     test.assert_eq(ircsess.irc_ctcp_reply(var c, "alice", "PING", "12345"), 0)
-    test.assert_eq(out(var c), "PRIVMSG #novo :hi\r\nNOTICE alice :hi\r\nPRIVMSG #novo :\x01ACTION waves\x01\r\nPRIVMSG alice :\x01VERSION\x01\r\nNOTICE alice :\x01PING 12345\x01\r\n")
+    test.assert_eq(out(var c),
+        "PRIVMSG #novo :hi\r\nNOTICE alice :hi\r\nPRIVMSG #novo :\x01ACTION waves\x01\r\nPRIVMSG alice :\x01VERSION\x01\r\nNOTICE alice :\x01PING 12345\x01\r\n")
 
 @test
 fn a_command_that_cannot_be_sent_leaves_the_queue_as_it_was()

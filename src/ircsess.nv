@@ -167,7 +167,7 @@ fn set_small(var out: IrcSmall, s: Str, spaces: Bool) -> Bool []
         return false
     for k in 0..str.len(s)
         let c = str.byte_at_or(s, k, 0)
-        if c == 0 or c == 13 or c == 10 or (c == 32 and not spaces)
+        if c == 0 or c == 13 or c == 10 or c == 32 and not spaces
             out.clear()
             return false
         let _ = out.push(c as u8)
@@ -326,22 +326,22 @@ fn irc_connect(var c: IrcClient) -> Int []
 @no_alloc
 fn cap_name(i: Int) -> Str []
     match i
-        0 => "multi-prefix"
-        1 => "away-notify"
-        2 => "account-notify"
-        3 => "account-tag"
-        4 => "server-time"
-        5 => "message-tags"
-        6 => "echo-message"
-        7 => "batch"
-        8 => "extended-join"
-        9 => "sasl"
+        0  => "multi-prefix"
+        1  => "away-notify"
+        2  => "account-notify"
+        3  => "account-tag"
+        4  => "server-time"
+        5  => "message-tags"
+        6  => "echo-message"
+        7  => "batch"
+        8  => "extended-join"
+        9  => "sasl"
         10 => "cap-notify"
         11 => "userhost-in-names"
         12 => "invite-notify"
         13 => "chghost"
         14 => "setname"
-        _ => "labeled-response"
+        _  => "labeled-response"
 
 // The capability bit of a name from `a` to `b` of the line, or 0.
 @tier(embedded)

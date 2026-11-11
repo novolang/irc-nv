@@ -843,7 +843,7 @@ fn tx_put(var t: IrcTx, b: Int) []
 fn tx_put_str(var t: IrcTx, s: Str, spaces: Bool) []
     for k in 0..str.len(s)
         let c = str.byte_at_or(s, k, 0)
-        if c == 0 or c == 13 or c == 10 or (c == 32 and not spaces)
+        if c == 0 or c == 13 or c == 10 or c == 32 and not spaces
             t.err = IRC_ERR_ARG
             return
         tx_put(var t, c)
@@ -854,7 +854,7 @@ fn tx_put_str(var t: IrcTx, s: Str, spaces: Bool) []
 fn tx_put_text(var t: IrcTx, var text: IrcText, spaces: Bool) []
     for k in 0..text.len()
         let c = text[k] as Int
-        if c == 0 or c == 13 or c == 10 or (c == 32 and not spaces)
+        if c == 0 or c == 13 or c == 10 or c == 32 and not spaces
             t.err = IRC_ERR_ARG
             return
         tx_put(var t, c)

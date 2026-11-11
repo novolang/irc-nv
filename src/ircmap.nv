@@ -155,7 +155,7 @@ fn irc_valid_nick(var a: IrcText, maxlen: Int) -> Bool []
         return false
     for k in 0..a.len()
         let c = a[k] as Int
-        let letter = (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z')
+        let letter = c >= 'a' and c <= 'z' or c >= 'A' and c <= 'Z'
         let special = c == '[' or c == ']' or c == 92 or c == '`' or c == '_' or c == '^' or c == '{'
             or c == '|' or c == '}'
         let numeral = c >= '0' and c <= '9'
