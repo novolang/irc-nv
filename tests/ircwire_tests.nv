@@ -1,0 +1,499 @@
+// tests/ircwire_tests.nv — the message form of RFC 1459 section 2.3.1 and RFC
+// 2812 section 2.3.1, with the tags of the IRCv3 message-tags specification
+// (https://ircv3.net/specs/extensions/message-tags.html, the page as served
+// on 2026-11-11), read and built.  The vectors of the ircdocs parser-tests
+// are in `ircparse_tests.nv`; these are the faults, the limits and the
+// accessors.
+
+use std.str
+use std.test
+use ircview
+use ircwire
+
+fn load(line: Str) -> IrcMsg
+    var m = ircwire.irc_msg_new()
+    let _ = ircview.irc_load(var m, line)
+    m
+
+fn code(line: Str) -> Int
+    var m = ircwire.irc_msg_new()
+    ircview.irc_load(var m, line)
+
+// Give the octets of `s` to `irc_feed` and answer the last verdict.
+fn feed_all(var m: IrcMsg, s: Str) -> Int
+    var last = 0
+    for k in 0..str.len(s)
+        last = ircwire.irc_feed(var m, str.byte_at_or(s, k, 0))
+    last
+
+@test
+fn parse_faults()
+    var m = ircwire.irc_msg_new()
+    test.assert_eq(ircwire.irc_parse(var m), IRC_ERR_EMPTY)
+    test.assert_eq(code("   "), IRC_ERR_EMPTY)
+    test.assert_eq(code("A\x00B"), IRC_ERR_BYTE)
+    test.assert_eq(code("A\rB"), IRC_ERR_BYTE)
+    test.assert_eq(code("A\nB"), IRC_ERR_BYTE)
+    test.assert_eq(code("@a"), IRC_ERR_TAGS)
+    test.assert_eq(code("@a   "), IRC_ERR_TAGS)
+    test.assert_eq(code("@" + str.repeat("a", 1023) + " X"), IRC_ERR_TAGS_LONG)
+    test.assert_eq(code("@" + str.repeat("a", 1022) + " X"), IRC_OK)
+    test.assert_eq(code(": X"), IRC_ERR_PREFIX)
+    test.assert_eq(code(":p"), IRC_ERR_COMMAND)
+    test.assert_eq(code(":p   "), IRC_ERR_COMMAND)
+    test.assert_eq(code("X " + str.repeat("a", 509)), IRC_ERR_LONG)
+    test.assert_eq(code("X " + str.repeat("a", 508)), IRC_OK)
+
+@test
+fn parameter_limit()
+    var fifteen = "X"
+    for _i in 0..15
+        fifteen = fifteen + " p"
+    test.assert_eq(code(fifteen), IRC_OK)
+    test.assert_eq(code(fifteen + " p"), IRC_ERR_PARAMS)
+    var fourteen = "X"
+    for _i in 0..14
+        fourteen = fourteen + " p"
+    var m = load(fourteen + " :a b")
+    test.assert_eq(ircwire.irc_param_count(var m), 15)
+    test.assert_eq(ircview.irc_param_str(var m, 14), "a b")
+    test.assert_eq(code(fifteen + " :a b"), IRC_ERR_PARAMS)
+
+@test
+fn spaces_between_parts_may_be_many()
+    var m = load("@a=b   :p!u@h    PRIVMSG    #c    :x  y")
+    test.assert_eq(ircview.irc_cmd_str(var m), "PRIVMSG")
+    test.assert_eq(ircview.irc_param_str(var m, 0), "#c")
+    test.assert_eq(ircview.irc_param_str(var m, 1), "x  y")
+    test.assert_eq(ircview.irc_tag_str(var m, "a") ?? "-", "b")
+    var lead = load("   PING x")
+    test.assert_eq(ircview.irc_cmd_str(var lead), "PING")
+
+@test
+fn feed_reads_lines_octet_by_octet()
+    var m = ircwire.irc_msg_new()
+    test.assert_eq(feed_all(var m, "PING"), IRC_FEED_NONE)
+    test.assert_eq(ircwire.irc_feed(var m, 10), IRC_FEED_MSG)
+    test.assert_eq(ircwire.irc_cmd_is(var m, "PING"), true)
+    test.assert_eq(m.err, IRC_OK)
+    // The message stays until the next octet; a CRLF line follows.
+    test.assert_eq(feed_all(var m, ":a PRIVMSG b :c\r\n"), IRC_FEED_MSG)
+    test.assert_eq(ircview.irc_param_str(var m, 1), "c")
+    // An empty line, with or without the CR, is ignored.
+    test.assert_eq(feed_all(var m, "\r\n"), IRC_FEED_NONE)
+    test.assert_eq(feed_all(var m, "\n"), IRC_FEED_NONE)
+    test.assert_eq(m.buf.len(), 0)
+    // A bare CR inside a line is a fault, and the next line is read.
+    test.assert_eq(feed_all(var m, "A\rB\r\n"), IRC_FEED_ERROR)
+    test.assert_eq(m.err, IRC_ERR_BYTE)
+    test.assert_eq(feed_all(var m, "QUIT\r\n"), IRC_FEED_MSG)
+    test.assert_eq(m.err, IRC_OK)
+
+@test
+fn feed_drops_a_line_that_outgrows_the_buffer()
+    var m = ircwire.irc_msg_new()
+    test.assert_eq(feed_all(var m, "X " + str.repeat("a", 1600)), IRC_FEED_NONE)
+    test.assert_eq(m.skipping, true)
+    test.assert_eq(ircwire.irc_feed(var m, 10), IRC_FEED_ERROR)
+    test.assert_eq(m.err, IRC_ERR_LONG)
+    test.assert_eq(m.skipping, false)
+    test.assert_eq(feed_all(var m, "QUIT\n"), IRC_FEED_MSG)
+    // A line that fits the buffer and not the 512 octets is a parse fault.
+    test.assert_eq(feed_all(var m, "X " + str.repeat("a", 600) + "\n"), IRC_FEED_ERROR)
+    test.assert_eq(m.err, IRC_ERR_LONG)
+    // The same line with tags: the tags are not counted.
+    test.assert_eq(feed_all(var m, "@a=b " + "X " + str.repeat("a", 500) + "\r\n"), IRC_FEED_MSG)
+
+@test
+fn command_and_numeric()
+    var m = load(":s 433 * bob :Nickname is already in use")
+    test.assert_eq(ircwire.irc_numeric(var m), 433)
+    test.assert_eq(ircwire.irc_cmd_is(var m, "433"), true)
+    test.assert_eq(ircwire.irc_cmd_is(var m, "43"), false)
+    test.assert_eq(ircwire.irc_cmd_is(var m, "PRIVMSG"), false)
+    var t: IrcText = Vec.new()
+    test.assert_eq(ircwire.irc_cmd_into(var m, var t), true)
+    test.assert_eq(ircview.irc_text_str(var t), "433")
+    var w = load("PRIVMSG a b")
+    test.assert_eq(ircwire.irc_numeric(var w), -1)
+    var four = load("4333 a")
+    test.assert_eq(ircwire.irc_numeric(var four), -1)
+    var mixed = load("4a3 a")
+    test.assert_eq(ircwire.irc_numeric(var mixed), -1)
+    var zero = load("001 a")
+    test.assert_eq(ircwire.irc_numeric(var zero), 1)
+
+@test
+fn parameters_are_read_by_position()
+    var m = load("X a bc :d e")
+    test.assert_eq(ircwire.irc_param_count(var m), 3)
+    test.assert_eq(ircwire.irc_param_len(var m, 0), 1)
+    test.assert_eq(ircwire.irc_param_len(var m, 2), 3)
+    test.assert_eq(ircwire.irc_param_len(var m, 3), -1)
+    test.assert_eq(ircwire.irc_param_len(var m, -1), -1)
+    var t: IrcText = Vec.new()
+    test.assert_eq(ircwire.irc_param_into(var m, 1, var t), true)
+    test.assert_eq(ircview.irc_text_str(var t), "bc")
+    test.assert_eq(ircwire.irc_param_into(var m, 3, var t), false)
+    test.assert_eq(t.len(), 0)
+    test.assert_eq(ircwire.irc_param_into(var m, -1, var t), false)
+    test.assert_eq(ircwire.irc_param_is(var m, 2, "d e"), true)
+    test.assert_eq(ircwire.irc_param_is(var m, 2, "d"), false)
+    test.assert_eq(ircwire.irc_param_is(var m, 3, "d e"), false)
+    test.assert_eq(ircwire.irc_param_is(var m, -1, "d e"), false)
+    test.assert_eq(ircwire.irc_span_is(var m, 0, 1, "X"), true)
+
+@test
+fn prefix_parts()
+    var full = load(":n!u@h X")
+    test.assert_eq(ircwire.irc_has_prefix(var full), true)
+    test.assert_eq(ircview.irc_prefix_str(var full), "n!u@h")
+    test.assert_eq(ircview.irc_nick_str(var full), "n")
+    test.assert_eq(ircview.irc_user_str(var full), "u")
+    test.assert_eq(ircview.irc_host_str(var full), "h")
+    test.assert_eq(ircwire.irc_prefix_is_server(var full), false)
+    var plain = load(":nick X")
+    test.assert_eq(ircview.irc_nick_str(var plain), "nick")
+    test.assert_eq(ircwire.irc_prefix_is_server(var plain), false)
+    var userless = load(":n@h X")
+    test.assert_eq(ircview.irc_nick_str(var userless), "n")
+    test.assert_eq(ircview.irc_user_str(var userless), "")
+    test.assert_eq(ircview.irc_host_str(var userless), "h")
+    var hostless = load(":n!u X")
+    test.assert_eq(ircview.irc_user_str(var hostless), "u")
+    test.assert_eq(ircview.irc_host_str(var hostless), "")
+    var server = load(":irc.example.com X")
+    test.assert_eq(ircwire.irc_prefix_is_server(var server), true)
+    var none = load("X a")
+    test.assert_eq(ircwire.irc_has_prefix(var none), false)
+    test.assert_eq(ircwire.irc_prefix_is_server(var none), false)
+    test.assert_eq(ircview.irc_prefix_str(var none), "")
+    test.assert_eq(ircview.irc_nick_str(var none), "")
+    test.assert_eq(ircview.irc_user_str(var none), "")
+    test.assert_eq(ircview.irc_host_str(var none), "")
+    var t: IrcText = Vec.new()
+    test.assert_eq(ircwire.irc_prefix_into(var none, var t), false)
+    test.assert_eq(ircwire.irc_nick_into(var none, var t), false)
+    test.assert_eq(ircwire.irc_user_into(var none, var t), false)
+    test.assert_eq(ircwire.irc_host_into(var none, var t), false)
+    // A bang after an at sign belongs to the host.
+    var odd = load(":n@h!x X")
+    test.assert_eq(ircview.irc_nick_str(var odd), "n")
+    test.assert_eq(ircview.irc_host_str(var odd), "h!x")
+
+@test
+fn tags_are_counted_and_read_by_position()
+    var m = load("@a=1;;b;c=;+d/e=x\\sy X")
+    test.assert_eq(ircwire.irc_tag_count(var m), 4)
+    var key: IrcText = Vec.new()
+    var value: IrcText = Vec.new()
+    test.assert_eq(ircwire.irc_tag_at(var m, 0, var key, var value), true)
+    test.assert_eq(ircview.irc_text_str(var key), "a")
+    test.assert_eq(ircview.irc_text_str(var value), "1")
+    test.assert_eq(ircwire.irc_tag_at(var m, 1, var key, var value), true)
+    test.assert_eq(ircview.irc_text_str(var key), "b")
+    test.assert_eq(value.len(), 0)
+    test.assert_eq(ircwire.irc_tag_at(var m, 3, var key, var value), true)
+    test.assert_eq(ircview.irc_text_str(var key), "+d/e")
+    test.assert_eq(ircview.irc_text_str(var value), "x y")
+    test.assert_eq(ircwire.irc_tag_at(var m, 4, var key, var value), false)
+    test.assert_eq(key.len(), 0)
+    var none = load("X a")
+    test.assert_eq(ircwire.irc_tag_count(var none), 0)
+    test.assert_eq(ircwire.irc_tag_at(var none, 0, var key, var value), false)
+    var empty_tags = load("@; X")
+    test.assert_eq(ircwire.irc_tag_count(var empty_tags), 0)
+
+@test
+fn tag_values_are_unescaped()
+    var m = load("@a=\\:\\s\\\\\\r\\n;b=x\\y;c=z\\;d=\\\\ X")
+    var out: IrcText = Vec.new()
+    test.assert_eq(ircwire.irc_tag_find(var m, "a", var out), 5)
+    test.assert_eq(ircview.irc_text_str(var out), "; \\\r\n")
+    // A backslash before an octet with no meaning is dropped.
+    test.assert_eq(ircview.irc_tag_str(var m, "b") ?? "-", "xy")
+    // A backslash at the end is dropped.
+    test.assert_eq(ircview.irc_tag_str(var m, "c") ?? "-", "z")
+    test.assert_eq(ircview.irc_tag_str(var m, "d") ?? "-", "\\")
+    test.assert_eq(ircview.irc_tag_str(var m, "e"), None)
+
+@test
+fn tag_names_are_case_sensitive_and_the_last_one_counts()
+    var m = load("@A=1;a=2;a=3;a X")
+    test.assert_eq(ircview.irc_tag_str(var m, "A") ?? "-", "1")
+    test.assert_eq(ircview.irc_tag_str(var m, "a") ?? "-", "")
+    var out: IrcText = Vec.new()
+    test.assert_eq(ircwire.irc_tag_find(var m, "a", var out), 0)
+    test.assert_eq(ircwire.irc_tag_find(var m, "B", var out), -1)
+    var plain = load("X a")
+    test.assert_eq(ircwire.irc_tag_find(var plain, "a", var out), -1)
+
+@test
+fn a_tag_that_does_not_fit_a_buffer_is_refused()
+    var m = load("@" + str.repeat("k", 600) + "=v X")
+    var key: IrcText = Vec.new()
+    var value: IrcText = Vec.new()
+    test.assert_eq(ircwire.irc_tag_at(var m, 0, var key, var value), false)
+    var v = load("@k=" + str.repeat("v", 600) + " X")
+    test.assert_eq(ircwire.irc_tag_at(var v, 0, var key, var value), false)
+    test.assert_eq(value.len(), 0)
+    var out: IrcText = Vec.new()
+    test.assert_eq(ircwire.irc_tag_find(var v, "k", var out), 512)
+    // A span over 512 octets does not fit `copy_span` either.
+    test.assert_eq(ircview.irc_load(var v, "@k=" + str.repeat("v", 600) + " X"), IRC_OK)
+
+fn line_of(var t: IrcTx) -> Str
+    ircview.irc_tx_str(var t)
+
+@test
+fn build_a_command()
+    var t = ircwire.irc_tx_new()
+    ircwire.irc_tx_begin(var t)
+    ircwire.irc_tx_cmd(var t, "PRIVMSG")
+    ircwire.irc_tx_param(var t, "#c")
+    ircwire.irc_tx_trailing(var t, "hello world")
+    test.assert_eq(ircwire.irc_tx_end(var t), IRC_OK)
+    test.assert_eq(ircwire.irc_tx_pending(var t), 25)
+    test.assert_eq(line_of(var t), "PRIVMSG #c :hello world\r\n")
+    test.assert_eq(ircwire.irc_tx_next(var t), -1)
+    // The queue is empty, so the next line starts at the front.
+    ircwire.irc_tx_begin(var t)
+    ircwire.irc_tx_cmd(var t, "QUIT")
+    test.assert_eq(ircwire.irc_tx_end(var t), IRC_OK)
+    test.assert_eq(t.head, 0)
+
+@test
+fn build_with_tags_and_a_prefix()
+    var t = ircwire.irc_tx_new()
+    ircwire.irc_tx_begin(var t)
+    ircwire.irc_tx_tag(var t, "+a", "b c;d\\e\r\nf")
+    ircwire.irc_tx_tag(var t, "k", "")
+    ircwire.irc_tx_prefix(var t, "n!u@h")
+    ircwire.irc_tx_cmd(var t, "TAGMSG")
+    ircwire.irc_tx_param(var t, "#c")
+    test.assert_eq(ircwire.irc_tx_end(var t), IRC_OK)
+    test.assert_eq(line_of(var t), "@+a=b\\sc\\:d\\\\e\\r\\nf;k :n!u@h TAGMSG #c\r\n")
+    ircwire.irc_tx_begin(var t)
+    ircwire.irc_tx_tag(var t, "a", "b")
+    ircwire.irc_tx_cmd(var t, "X")
+    test.assert_eq(ircwire.irc_tx_end(var t), IRC_OK)
+    test.assert_eq(line_of(var t), "@a=b X\r\n")
+    ircwire.irc_tx_begin(var t)
+    ircwire.irc_tx_prefix(var t, "p")
+    ircwire.irc_tx_cmd(var t, "X")
+    test.assert_eq(ircwire.irc_tx_end(var t), IRC_OK)
+    test.assert_eq(line_of(var t), ":p X\r\n")
+
+@test
+fn build_refuses_a_bad_tag()
+    var t = ircwire.irc_tx_new()
+    for key in ["", "a;b", "a=b", "a b", "a\x00", "a\r", "a\n"]
+        ircwire.irc_tx_begin(var t)
+        ircwire.irc_tx_tag(var t, key, "v")
+        ircwire.irc_tx_cmd(var t, "X")
+        test.assert_eq(ircwire.irc_tx_end(var t), IRC_ERR_ARG)
+    ircwire.irc_tx_begin(var t)
+    ircwire.irc_tx_tag(var t, "a", "v\x00")
+    ircwire.irc_tx_cmd(var t, "X")
+    test.assert_eq(ircwire.irc_tx_end(var t), IRC_ERR_ARG)
+    // A tag after the command.
+    ircwire.irc_tx_begin(var t)
+    ircwire.irc_tx_cmd(var t, "X")
+    ircwire.irc_tx_tag(var t, "a", "v")
+    test.assert_eq(ircwire.irc_tx_end(var t), IRC_ERR_ARG)
+    test.assert_eq(ircwire.irc_tx_pending(var t), 0)
+    test.assert_eq(t.lost, 9)
+
+@test
+fn build_refuses_a_bad_command_or_prefix()
+    var t = ircwire.irc_tx_new()
+    for cmd in ["", "A B", "A\r", "A\n", "A\x00"]
+        ircwire.irc_tx_begin(var t)
+        ircwire.irc_tx_cmd(var t, cmd)
+        test.assert_eq(ircwire.irc_tx_end(var t), IRC_ERR_ARG)
+    ircwire.irc_tx_begin(var t)
+    ircwire.irc_tx_cmd(var t, "A")
+    ircwire.irc_tx_cmd(var t, "B")
+    test.assert_eq(ircwire.irc_tx_end(var t), IRC_ERR_ARG)
+    for prefix in ["", "a b", "a\r"]
+        ircwire.irc_tx_begin(var t)
+        ircwire.irc_tx_prefix(var t, prefix)
+        ircwire.irc_tx_cmd(var t, "A")
+        test.assert_eq(ircwire.irc_tx_end(var t), IRC_ERR_ARG)
+    ircwire.irc_tx_begin(var t)
+    ircwire.irc_tx_prefix(var t, "a")
+    ircwire.irc_tx_prefix(var t, "b")
+    ircwire.irc_tx_cmd(var t, "A")
+    test.assert_eq(ircwire.irc_tx_end(var t), IRC_ERR_ARG)
+    ircwire.irc_tx_begin(var t)
+    ircwire.irc_tx_cmd(var t, "A")
+    ircwire.irc_tx_prefix(var t, "b")
+    test.assert_eq(ircwire.irc_tx_end(var t), IRC_ERR_ARG)
+    ircwire.irc_tx_begin(var t)
+    test.assert_eq(ircwire.irc_tx_end(var t), IRC_ERR_COMMAND)
+    ircwire.irc_tx_begin(var t)
+    ircwire.irc_tx_prefix(var t, "a")
+    test.assert_eq(ircwire.irc_tx_end(var t), IRC_ERR_COMMAND)
+
+@test
+fn build_refuses_a_bad_parameter()
+    var t = ircwire.irc_tx_new()
+    for p in ["", ":x", "a b", "a\r", "a\n", "a\x00"]
+        ircwire.irc_tx_begin(var t)
+        ircwire.irc_tx_cmd(var t, "X")
+        ircwire.irc_tx_param(var t, p)
+        test.assert_eq(ircwire.irc_tx_end(var t), IRC_ERR_ARG)
+    // A parameter before the command, and after the trailing one.
+    ircwire.irc_tx_begin(var t)
+    ircwire.irc_tx_param(var t, "a")
+    test.assert_eq(ircwire.irc_tx_end(var t), IRC_ERR_ARG)
+    ircwire.irc_tx_begin(var t)
+    ircwire.irc_tx_cmd(var t, "X")
+    ircwire.irc_tx_trailing(var t, "a b")
+    ircwire.irc_tx_param(var t, "c")
+    test.assert_eq(ircwire.irc_tx_end(var t), IRC_ERR_ARG)
+    ircwire.irc_tx_begin(var t)
+    ircwire.irc_tx_cmd(var t, "X")
+    ircwire.irc_tx_trailing(var t, "a b")
+    ircwire.irc_tx_trailing(var t, "c")
+    test.assert_eq(ircwire.irc_tx_end(var t), IRC_ERR_ARG)
+    ircwire.irc_tx_begin(var t)
+    ircwire.irc_tx_trailing(var t, "a")
+    test.assert_eq(ircwire.irc_tx_end(var t), IRC_ERR_ARG)
+    for bad in ["a\r", "a\n", "a\x00"]
+        ircwire.irc_tx_begin(var t)
+        ircwire.irc_tx_cmd(var t, "X")
+        ircwire.irc_tx_trailing(var t, bad)
+        test.assert_eq(ircwire.irc_tx_end(var t), IRC_ERR_ARG)
+    // Fifteen parameters fit, a sixteenth does not.
+    ircwire.irc_tx_begin(var t)
+    ircwire.irc_tx_cmd(var t, "X")
+    for _i in 0..15
+        ircwire.irc_tx_param(var t, "p")
+    test.assert_eq(ircwire.irc_tx_end(var t), IRC_OK)
+    ircwire.irc_tx_begin(var t)
+    ircwire.irc_tx_cmd(var t, "X")
+    for _i in 0..15
+        ircwire.irc_tx_param(var t, "p")
+    ircwire.irc_tx_trailing(var t, "q")
+    test.assert_eq(ircwire.irc_tx_end(var t), IRC_ERR_ARG)
+    ircwire.irc_tx_begin(var t)
+    ircwire.irc_tx_cmd(var t, "X")
+    for _i in 0..15
+        ircwire.irc_tx_param(var t, "p")
+    ircwire.irc_tx_param(var t, "q")
+    test.assert_eq(ircwire.irc_tx_end(var t), IRC_ERR_ARG)
+
+@test
+fn build_from_buffers()
+    var t = ircwire.irc_tx_new()
+    var text: IrcText = Vec.new()
+    for b in [104, 105, 32, 116]
+        let _ = text.push(b as u8)
+    ircwire.irc_tx_begin(var t)
+    ircwire.irc_tx_cmd(var t, "PRIVMSG")
+    ircwire.irc_tx_param_bytes(var t, var text)
+    ircwire.irc_tx_trailing_bytes(var t, var text)
+    test.assert_eq(ircwire.irc_tx_end(var t), IRC_ERR_ARG)
+    var word: IrcText = Vec.new()
+    let _ = word.push(104 as u8)
+    ircwire.irc_tx_begin(var t)
+    ircwire.irc_tx_cmd(var t, "PRIVMSG")
+    ircwire.irc_tx_param_bytes(var t, var word)
+    ircwire.irc_tx_trailing_bytes(var t, var text)
+    test.assert_eq(ircwire.irc_tx_end(var t), IRC_OK)
+    test.assert_eq(line_of(var t), "PRIVMSG h :hi t\r\n")
+    var empty: IrcText = Vec.new()
+    var colon: IrcText = Vec.new()
+    let _ = colon.push(':' as u8)
+    var nul: IrcText = Vec.new()
+    let _ = nul.push(0 as u8)
+    ircwire.irc_tx_begin(var t)
+    ircwire.irc_tx_param_bytes(var t, var word)
+    test.assert_eq(ircwire.irc_tx_end(var t), IRC_ERR_ARG)
+    ircwire.irc_tx_begin(var t)
+    ircwire.irc_tx_cmd(var t, "X")
+    ircwire.irc_tx_param_bytes(var t, var empty)
+    test.assert_eq(ircwire.irc_tx_end(var t), IRC_ERR_ARG)
+    ircwire.irc_tx_begin(var t)
+    ircwire.irc_tx_cmd(var t, "X")
+    ircwire.irc_tx_param_bytes(var t, var colon)
+    test.assert_eq(ircwire.irc_tx_end(var t), IRC_ERR_ARG)
+    ircwire.irc_tx_begin(var t)
+    ircwire.irc_tx_cmd(var t, "X")
+    ircwire.irc_tx_param_bytes(var t, var nul)
+    test.assert_eq(ircwire.irc_tx_end(var t), IRC_ERR_ARG)
+    ircwire.irc_tx_begin(var t)
+    ircwire.irc_tx_cmd(var t, "X")
+    ircwire.irc_tx_trailing_bytes(var t, var nul)
+    test.assert_eq(ircwire.irc_tx_end(var t), IRC_ERR_ARG)
+    ircwire.irc_tx_begin(var t)
+    ircwire.irc_tx_trailing_bytes(var t, var word)
+    test.assert_eq(ircwire.irc_tx_end(var t), IRC_ERR_ARG)
+    ircwire.irc_tx_begin(var t)
+    ircwire.irc_tx_cmd(var t, "X")
+    ircwire.irc_tx_trailing_bytes(var t, var word)
+    ircwire.irc_tx_param_bytes(var t, var word)
+    test.assert_eq(ircwire.irc_tx_end(var t), IRC_ERR_ARG)
+    ircwire.irc_tx_begin(var t)
+    ircwire.irc_tx_cmd(var t, "X")
+    for _i in 0..15
+        ircwire.irc_tx_param(var t, "p")
+    ircwire.irc_tx_param_bytes(var t, var word)
+    test.assert_eq(ircwire.irc_tx_end(var t), IRC_ERR_ARG)
+    ircwire.irc_tx_begin(var t)
+    ircwire.irc_tx_cmd(var t, "X")
+    for _i in 0..15
+        ircwire.irc_tx_param(var t, "p")
+    ircwire.irc_tx_trailing_bytes(var t, var word)
+    test.assert_eq(ircwire.irc_tx_end(var t), IRC_ERR_ARG)
+
+@test
+fn a_line_over_512_octets_is_refused_whole()
+    var t = ircwire.irc_tx_new()
+    ircwire.irc_tx_begin(var t)
+    ircwire.irc_tx_cmd(var t, "PRIVMSG")
+    ircwire.irc_tx_param(var t, "#c")
+    ircwire.irc_tx_trailing(var t, str.repeat("a", 498))
+    test.assert_eq(ircwire.irc_tx_end(var t), IRC_OK)
+    test.assert_eq(ircwire.irc_tx_pending(var t), 512)
+    let before = ircwire.irc_tx_pending(var t)
+    ircwire.irc_tx_begin(var t)
+    ircwire.irc_tx_cmd(var t, "PRIVMSG")
+    ircwire.irc_tx_param(var t, "#c")
+    ircwire.irc_tx_trailing(var t, str.repeat("a", 499))
+    test.assert_eq(ircwire.irc_tx_end(var t), IRC_ERR_LONG)
+    test.assert_eq(ircwire.irc_tx_pending(var t), before)
+    test.assert_eq(t.lost, 1)
+    // Tags do not count against the 512.
+    var u = ircwire.irc_tx_new()
+    ircwire.irc_tx_begin(var u)
+    ircwire.irc_tx_tag(var u, "a", str.repeat("b", 100))
+    ircwire.irc_tx_cmd(var u, "PRIVMSG")
+    ircwire.irc_tx_param(var u, "#c")
+    ircwire.irc_tx_trailing(var u, str.repeat("a", 495))
+    test.assert_eq(ircwire.irc_tx_end(var u), IRC_OK)
+
+@test
+fn a_full_queue_refuses_a_line_and_keeps_the_others()
+    var t = ircwire.irc_tx_new()
+    var n = 0
+    for _i in 0..4
+        ircwire.irc_tx_begin(var t)
+        ircwire.irc_tx_cmd(var t, "PRIVMSG")
+        ircwire.irc_tx_param(var t, "#c")
+        ircwire.irc_tx_trailing(var t, str.repeat("a", 230))
+        if ircwire.irc_tx_end(var t) == IRC_OK
+            n = n + 1
+    test.assert_eq(n, 4)
+    let before = ircwire.irc_tx_pending(var t)
+    ircwire.irc_tx_begin(var t)
+    ircwire.irc_tx_cmd(var t, "PRIVMSG")
+    ircwire.irc_tx_param(var t, "#c")
+    ircwire.irc_tx_trailing(var t, str.repeat("a", 230))
+    test.assert_eq(ircwire.irc_tx_end(var t), IRC_ERR_FULL)
+    test.assert_eq(ircwire.irc_tx_pending(var t), before)
+    // Reading some octets leaves a line half read; the rest stays queued.
+    for _k in 0..10
+        let _ = ircwire.irc_tx_next(var t)
+    test.assert_eq(ircwire.irc_tx_pending(var t), before - 10)

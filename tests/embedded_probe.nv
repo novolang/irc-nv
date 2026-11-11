@@ -1,0 +1,11 @@
+use ircx
+
+@tier(rt)
+fn main() [hw]
+    bsp.board.init()
+    var b: IrcBuf = Vec.new()
+    let _ = b.push(65 as u8)
+    if ircx.eq_lit(b, "A")
+        hal.uart.write("PASS: irc-embedded\n")
+    loop
+        hal.timer.delay_ms(1000)

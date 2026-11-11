@@ -1,0 +1,118 @@
+// ircmode.nv — the mode strings of MODE messages, one change at a time.
+//
+// A MODE message carries a mode string and the arguments the modes in it
+// take: `MODE #chan +ov-k alice bob key`.  The string is a run of signs and
+// mode letters.  Whether a letter takes an argument is not in the letter
+// but in the server's CHANMODES and PREFIX (`ircsupport`):
+//
+//   a status mode (PREFIX) and a type A or type B mode   always
+//   a type C mode                                        when it is set
+//   a type D mode, and every user mode                   never
+//
+// A walk reads the mode string of a message and gives back each change with
+// its sign, its letter and the position of its argument among the parameters.
+// A mode the server did not announce is read as having no argument, which is
+// what a client that does not know the mode can do; its `kind` says so.
+//
+// The same walk reads the string of a user MODE or of RPL_UMODEIS (221) when
+// it is begun for a user, and the string of RPL_CHANNELMODEIS (324) when it
+// is begun at parameter 2.
+
+use ircsupport
+use ircwire
+
+// A mode needs an argument and the message has none left.
+pub const IRC_MODE_NOARG = 1
+
+// A walk over a mode string.
+//
+// The fields are readable and are not for writing.
+pub @value
+struct IrcModeWalk
+    // The position of the mode string among the parameters.
+    first: Int
+    // The next octet of the mode string.
+    idx: Int
+    // The next parameter that is an argument.
+    argi: Int
+    // Whether the last change is a set (`+`) or a removal (`-`).
+    adding: Bool
+    // Whether the modes are user modes.
+    user: Bool
+    // The letter of the last change.
+    mode: Int
+    // Its group, an `IRC_MK_` value.
+    kind: Int
+    // The position of its argument among the parameters, or -1.
+    arg: Int
+    // The fault that ended the walk, or 0.
+    err: Int
+
+// Begin a walk over the mode string in parameter `first`.  The arguments are
+// the parameters after it.  `user` says the modes are user modes, which take
+// none.
+//
+// ```novo
+// use ircmode
+//
+// fn main() [io]
+//     let w = ircmode.irc_modes_begin(1, false)
+//     println("${w.first} ${w.argi}")   // 1 2
+// ```
+pub @tier(embedded)
+@no_alloc
+fn irc_modes_begin(first: Int, user: Bool) -> IrcModeWalk []
+    IrcModeWalk { first: first, idx: 0, argi: first + 1, adding: true, user: user, mode: 0,
+                  kind: ircsupport.IRC_MK_NONE, arg: -1, err: 0 }
+
+// Take the next change.  Answers 1 and sets `adding`, `mode`, `kind` and `arg`
+// for a change, 0 when the string is finished, and -1 with `err` set to
+// `IRC_MODE_NOARG` when a mode needs an argument and there is none.
+//
+// ```novo
+// use ircmode
+// use ircsupport
+// use ircview
+// use ircwire
+//
+// fn main() [io]
+//     var m = ircwire.irc_msg_new()
+//     let _ = ircview.irc_load(var m, "MODE #c +ok-l alice key")
+//     var s = ircsupport.irc_support_new()
+//     var w = ircmode.irc_modes_begin(1, false)
+//     var n = 0
+//     for _i in 0..8
+//         if ircmode.irc_modes_next(var w, var m, var s) == 1
+//             n = n + 1
+//     println("${n}")   // 3
+// ```
+pub @tier(embedded)
+@no_alloc
+fn irc_modes_next(var w: IrcModeWalk, var m: IrcMsg, var s: IrcSupport) -> Int []
+    if w.first < 0 or w.first >= m.nparams
+        return 0
+    let a = m.p0[w.first]
+    let n = m.p1[w.first] - a
+    for _k in 0..n + 1
+        if w.idx >= n
+            return 0
+        let c = m.buf[a + w.idx] as Int
+        w.idx = w.idx + 1
+        if c == '+'
+            w.adding = true
+        elif c == '-'
+            w.adding = false
+        else
+            w.mode = c
+            w.arg = -1
+            w.kind = ircsupport.IRC_MK_D
+            if not w.user
+                w.kind = ircsupport.irc_mode_kind(var s, c)
+            if ircsupport.irc_mode_has_arg(w.kind, w.adding)
+                if w.argi >= m.nparams
+                    w.err = IRC_MODE_NOARG
+                    return -1
+                w.arg = w.argi
+                w.argi = w.argi + 1
+            return 1
+    0

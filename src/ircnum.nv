@@ -1,0 +1,100 @@
+// ircnum.nv — the numeric replies a client reads, as named constants.
+//
+// A numeric reply is a three-digit command (RFC 2812 section 5).  The names
+// are those of RFC 2812 and, for 005, of the ISUPPORT draft; the spelling
+// `RPL_` and `ERR_` is kept so that a program reads like the document.  The
+// replies below are the ones a client needs to register, to join a channel
+// and to log in with SASL; a server sends many more, and `irc_numeric` of
+// `ircwire` answers the number of any line.
+
+// 001: the server welcomes the client, and registration is complete.
+pub const RPL_WELCOME = 1
+// 002: the server's name and version.
+pub const RPL_YOURHOST = 2
+// 003: when the server was created.
+pub const RPL_CREATED = 3
+// 004: the server's name, version and modes.
+pub const RPL_MYINFO = 4
+// 005: the features of the server (ISUPPORT), as tokens.
+pub const RPL_ISUPPORT = 5
+// 221: the user modes of the client.
+pub const RPL_UMODEIS = 221
+// 324: the modes of a channel.
+pub const RPL_CHANNELMODEIS = 324
+// 331: the channel has no topic.
+pub const RPL_NOTOPIC = 331
+// 332: the topic of a channel.
+pub const RPL_TOPIC = 332
+// 353: some names of the members of a channel.
+pub const RPL_NAMREPLY = 353
+// 366: the list of names is complete.
+pub const RPL_ENDOFNAMES = 366
+// 372: a line of the message of the day.
+pub const RPL_MOTD = 372
+// 375: the message of the day begins.
+pub const RPL_MOTDSTART = 375
+// 376: the message of the day is complete.
+pub const RPL_ENDOFMOTD = 376
+// 432: the nickname has characters it may not.
+pub const ERR_ERRONEUSNICKNAME = 432
+// 433: the nickname is in use.
+pub const ERR_NICKNAMEINUSE = 433
+// 451: the client has not registered.
+pub const ERR_NOTREGISTERED = 451
+// 461: a command lacks parameters.
+pub const ERR_NEEDMOREPARAMS = 461
+// 462: the client has registered already.
+pub const ERR_ALREADYREGISTRED = 462
+// 464: the password is wrong.
+pub const ERR_PASSWDMISMATCH = 464
+// 471: the channel is full.
+pub const ERR_CHANNELISFULL = 471
+// 472: the mode is not known.
+pub const ERR_UNKNOWNMODE = 472
+// 473: the channel is invite-only.
+pub const ERR_INVITEONLYCHAN = 473
+// 474: the client is banned from the channel.
+pub const ERR_BANNEDFROMCHAN = 474
+// 475: the channel key is wrong.
+pub const ERR_BADCHANNELKEY = 475
+// 900: the client is logged in to an account (IRCv3 SASL).
+pub const RPL_LOGGEDIN = 900
+// 903: SASL authentication succeeded.
+pub const RPL_SASLSUCCESS = 903
+// 904: SASL authentication failed.
+pub const ERR_SASLFAIL = 904
+// 905: the SASL message was too long.
+pub const ERR_SASLTOOLONG = 905
+// 906: SASL authentication was aborted.
+pub const ERR_SASLABORTED = 906
+// 907: the client has authenticated already.
+pub const ERR_SASLALREADY = 907
+// 908: the SASL mechanisms the server offers.
+pub const RPL_SASLMECHS = 908
+
+// Whether `n` is an error reply: 400 to 599, the range RFC 2812 gives the
+// `ERR_` numerics.
+//
+// ```novo
+// use ircnum
+//
+// fn main() [io]
+//     println("${ircnum.irc_is_error(ircnum.ERR_NICKNAMEINUSE)} ${ircnum.irc_is_error(ircnum.RPL_WELCOME)}")   // true false
+// ```
+pub @tier(embedded)
+@no_alloc
+fn irc_is_error(n: Int) -> Bool []
+    n >= 400 and n < 600
+
+// Whether `n` is one of the SASL failures, 904 to 907.
+//
+// ```novo
+// use ircnum
+//
+// fn main() [io]
+//     println("${ircnum.irc_is_sasl_failure(ircnum.ERR_SASLFAIL)}")   // true
+// ```
+pub @tier(embedded)
+@no_alloc
+fn irc_is_sasl_failure(n: Int) -> Bool []
+    n >= ERR_SASLFAIL and n <= ERR_SASLALREADY

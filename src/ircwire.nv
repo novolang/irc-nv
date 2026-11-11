@@ -1,0 +1,1166 @@
+// ircwire.nv — the lines of IRC as values and as bytes, with no allocation.
+//
+// `[]` THROUGHOUT and `@tier(embedded)` on all of it.  A message is, in the
+// pseudo-BNF of RFC 1459 section 2.3.1 as the IRCv3 message-tags
+// specification extends it,
+//
+//   ['@' <tags> SPACE] [':' <prefix> SPACE] <command> [params] CRLF
+//
+// A line is at most 512 octets with its CRLF; the tags are outside that
+// count.  This module holds one line in an `IrcMsg`: the octets as they
+// came, and the positions of the tags, the prefix, the command and the
+// parameters in them.  Nothing is copied while a line is read, and an
+// accessor that answers text copies it into a buffer the caller owns.
+//
+// SPACES.  The prefix, the command and the parameters are separated by one
+// or more spaces, as RFC 1459 section 2.3.1 has it and not as RFC 2812 does,
+// because a server that sends two is common and a client that refuses it is
+// no use.  A parameter that begins with a colon is the last one and takes
+// the rest of the line, spaces and all.  The fifteenth parameter needs no
+// colon.
+//
+// LIMITS.  `IrcMsg` keeps 1,536 octets: the 512 of the line and up to 1,024
+// of tag data with its `@` and its space.  IRCv3 allows 8,191 octets of tags
+// (4,094 of tag data from the server and as many from the client), which
+// does not fit a device that has 64 KB; a line whose tag section is longer
+// than 1,024 is refused with `IRC_ERR_TAGS_LONG`, and a line is dropped by
+// `irc_feed` when it is longer than the buffer.
+//
+// BUILDING is done in an `IrcTx`, the queue of octets to send.  A line is
+// begun, given its tags, command and parameters, and ended.  The first
+// refusal is kept, the rest of the calls do nothing, and the end removes the
+// whole line from the queue, so a line that was refused leaves no half of
+// itself behind.
+
+use std.str
+
+// No fault.
+pub const IRC_OK = 0
+// The line holds nothing.
+pub const IRC_ERR_EMPTY = 1
+// The line holds a NUL, a CR or an LF.
+pub const IRC_ERR_BYTE = 2
+// The tag section has no command after it.
+pub const IRC_ERR_TAGS = 3
+// The tag section is longer than 1,024 octets.
+pub const IRC_ERR_TAGS_LONG = 4
+// The prefix is empty.
+pub const IRC_ERR_PREFIX = 5
+// There is no command.
+pub const IRC_ERR_COMMAND = 6
+// There are more than fifteen parameters.
+pub const IRC_ERR_PARAMS = 7
+// The line is longer than 512 octets with its CRLF.
+pub const IRC_ERR_LONG = 8
+// An argument is empty, holds a space where it may not, or holds a NUL, a
+// CR or an LF.
+pub const IRC_ERR_ARG = 9
+// The queue has no room for the line.
+pub const IRC_ERR_FULL = 10
+
+// `irc_feed`: the octet was taken and nothing is complete.
+pub const IRC_FEED_NONE = 0
+// `irc_feed`: a line is complete and parsed, in the message.
+pub const IRC_FEED_MSG = 1
+// `irc_feed`: a line was dropped; `m.err` says why.
+pub const IRC_FEED_ERROR = 2
+
+// The octets of a line with its CRLF, without the tags: 512.
+pub const IRC_BODY_MAX = 512
+// The octets of the tag section kept, with its `@` and its space: 1,024.
+pub const IRC_TAGS_MAX = 1024
+// The most parameters a message has: 15.
+pub const IRC_PARAMS_MAX = 15
+// The octets `IrcMsg` holds: 1,536.
+pub const IRC_LINE_CAP = 1536
+// The octets a buffer of text holds: 512.
+pub const IRC_TEXT_MAX = 512
+// The octets an `IrcTx` holds: 1,024.
+pub const IRC_OUT_CAP = 1024
+
+// The octets of one line, without its CRLF.
+pub alias IrcLine = Vec[u8; 1536]
+// A buffer for a piece of text that is copied out of a line or into one.
+pub alias IrcText = Vec[u8; 512]
+// The octets waiting to be sent.
+pub alias IrcOut = Vec[u8; 1024]
+// The positions of the parameters of a line.
+pub alias IrcSpans = Vec[Int; 16]
+
+// One line, held as it came and located.
+//
+// The fields are readable and are not for writing; the functions of this
+// module are the only writers.
+pub @value
+struct IrcMsg
+    // The line, without its CRLF.
+    buf: IrcLine
+    // Whether the last call of `irc_feed` finished a line, so that the next
+    // one begins a new line.
+    fresh: Bool
+    // Whether the line being read is over the buffer and is being dropped.
+    skipping: Bool
+    // The fault of the last line `irc_feed` dropped.
+    err: Int
+    // Whether the line has a tag section.
+    has_tags: Bool
+    // The tag data: the octets after the `@` and before the space.
+    tag0: Int
+    tag1: Int
+    // Whether the line has a prefix.
+    has_prefix: Bool
+    // The prefix, without the colon.
+    pre0: Int
+    pre1: Int
+    // The position of the `!` of a prefix, or -1.
+    bang: Int
+    // The position of the `@` of a prefix, or -1.
+    at: Int
+    // The command.
+    cmd0: Int
+    cmd1: Int
+    // The number of parameters.
+    nparams: Int
+    // The start and the end of each parameter.
+    p0: IrcSpans
+    p1: IrcSpans
+
+// A queue of octets to send, and the line being built in it.
+//
+// The fields are readable and are not for writing.
+pub @value
+struct IrcTx
+    // The octets, from `head` on those not yet taken.
+    q: IrcOut
+    // The position of the next octet to take.
+    head: Int
+    // The length of the queue when the line being built began.
+    mark: Int
+    // The first fault of the line being built.
+    err: Int
+    // The tags written to the line so far.
+    ntags: Int
+    // The position in `q` where the line without its tags begins.
+    body0: Int
+    // Whether the prefix has been written.
+    has_prefix: Bool
+    // Whether the command has been written.
+    has_cmd: Bool
+    // The parameters written so far.
+    nparams: Int
+    // Whether the trailing parameter has been written.
+    closed: Bool
+    // The number of lines refused.
+    lost: Int
+
+// A message with nothing in it.
+//
+// ```novo
+// use ircwire
+//
+// fn main() [io]
+//     let m = ircwire.irc_msg_new()
+//     println("${m.nparams} ${m.buf.len()}")   // 0 0
+// ```
+pub @tier(embedded)
+@no_alloc
+fn irc_msg_new() -> IrcMsg []
+    IrcMsg { buf: Vec.new(), fresh: false, skipping: false, err: 0, has_tags: false, tag0: 0, tag1: 0,
+             has_prefix: false, pre0: 0, pre1: 0, bang: -1, at: -1, cmd0: 0, cmd1: 0, nparams: 0,
+             p0: Vec.new(), p1: Vec.new() }
+
+// An empty queue.
+//
+// ```novo
+// use ircwire
+//
+// fn main() [io]
+//     let t = ircwire.irc_tx_new()
+//     println("${ircwire.irc_tx_pending(var t)}")   // 0
+// ```
+pub @tier(embedded)
+@no_alloc
+fn irc_tx_new() -> IrcTx []
+    IrcTx { q: Vec.new(), head: 0, mark: 0, err: 0, ntags: 0, body0: 0, has_prefix: false, has_cmd: false, nparams: 0,
+            closed: false, lost: 0 }
+
+// The position of the first space at or after `i`, or `n` when there is none.
+@tier(embedded)
+@no_alloc
+fn find_space(var b: IrcLine, i: Int, n: Int) -> Int []
+    for j in i..n
+        if (b[j] as Int) == 32
+            return j
+    n
+
+// The position of the first octet at or after `i` that is not a space, or
+// `n` when there is none.
+@tier(embedded)
+@no_alloc
+fn skip_spaces(var b: IrcLine, i: Int, n: Int) -> Int []
+    for j in i..n
+        if (b[j] as Int) != 32
+            return j
+    n
+
+// Locate the parts of the line in `m.buf`.
+//
+// Answers `IRC_OK`, or the first of: `IRC_ERR_EMPTY` for a line of spaces,
+// `IRC_ERR_BYTE` for a NUL, a CR or an LF in it, `IRC_ERR_TAGS_LONG` for a
+// tag section over 1,024 octets, `IRC_ERR_TAGS` for tags and nothing after
+// them, `IRC_ERR_LONG` for more than 510 octets after the tags,
+// `IRC_ERR_PREFIX` for a colon and a space, `IRC_ERR_COMMAND` for a prefix
+// and no command, and `IRC_ERR_PARAMS` for a sixteenth parameter.  A command
+// is any run of octets up to a space; `irc_numeric` says whether it is a
+// number.
+//
+// ```novo
+// use ircwire
+//
+// fn main() [io]
+//     var m = ircwire.irc_msg_new()
+//     for b in [58, 110, 33, 117, 64, 104, 32, 80, 73, 78, 71, 32, 120]
+//         let _ = m.buf.push(b as u8)
+//     println("${ircwire.irc_parse(var m)} ${m.nparams}")   // 0 1
+// ```
+pub @tier(embedded)
+@no_alloc
+fn irc_parse(var m: IrcMsg) -> Int []
+    m.has_tags = false
+    m.has_prefix = false
+    m.bang = -1
+    m.at = -1
+    m.nparams = 0
+    m.p0.clear()
+    m.p1.clear()
+    let n = m.buf.len()
+    for k in 0..n
+        let c = m.buf[k] as Int
+        if c == 0 or c == 13 or c == 10
+            return IRC_ERR_BYTE
+    var i = skip_spaces(var m.buf, 0, n)
+    if i >= n
+        return IRC_ERR_EMPTY
+    if (m.buf[i] as Int) == '@'
+        let sp = find_space(var m.buf, i, n)
+        if sp - i + 1 > IRC_TAGS_MAX
+            return IRC_ERR_TAGS_LONG
+        m.has_tags = true
+        m.tag0 = i + 1
+        m.tag1 = sp
+        i = skip_spaces(var m.buf, sp, n)
+        if i >= n
+            return IRC_ERR_TAGS
+    if n - i > IRC_BODY_MAX - 2
+        return IRC_ERR_LONG
+    if (m.buf[i] as Int) == ':'
+        let sp = find_space(var m.buf, i, n)
+        if sp == i + 1
+            return IRC_ERR_PREFIX
+        m.has_prefix = true
+        m.pre0 = i + 1
+        m.pre1 = sp
+        for k in m.pre0..m.pre1
+            let c = m.buf[k] as Int
+            if c == '!' and m.bang < 0 and m.at < 0
+                m.bang = k
+            if c == '@' and m.at < 0
+                m.at = k
+        i = skip_spaces(var m.buf, sp, n)
+        if i >= n
+            return IRC_ERR_COMMAND
+    let ce = find_space(var m.buf, i, n)
+    m.cmd0 = i
+    m.cmd1 = ce
+    i = ce
+    for _p in 0..16
+        i = skip_spaces(var m.buf, i, n)
+        if i >= n
+            return IRC_OK
+        if m.nparams >= IRC_PARAMS_MAX
+            return IRC_ERR_PARAMS
+        if (m.buf[i] as Int) == ':'
+            let _ = m.p0.push(i + 1)
+            let _ = m.p1.push(n)
+            m.nparams = m.nparams + 1
+            return IRC_OK
+        let e = find_space(var m.buf, i, n)
+        let _ = m.p0.push(i)
+        let _ = m.p1.push(e)
+        m.nparams = m.nparams + 1
+        i = e
+    IRC_OK
+
+// Give the line one octet at a time.  An LF ends the line and a CR before it
+// is removed.  An empty line is ignored, as RFC 2812 section 2.3.1 says.
+//
+// Answers `IRC_FEED_NONE`, `IRC_FEED_MSG` when a line was parsed and is in
+// `m`, or `IRC_FEED_ERROR` when a line was dropped and `m.err` says why: a
+// fault of `irc_parse`, or `IRC_ERR_LONG` for a line that did not fit
+// `IRC_LINE_CAP` octets.  The message stays readable until the next octet is
+// given.
+//
+// ```novo
+// use ircwire
+//
+// fn main() [io]
+//     var m = ircwire.irc_msg_new()
+//     var got = 0
+//     for b in [80, 73, 78, 71, 32, 120, 13, 10]
+//         got = ircwire.irc_feed(var m, b)
+//     println("${got} ${ircwire.irc_numeric(var m)}")   // 1 -1
+// ```
+pub @tier(embedded)
+@no_alloc
+fn irc_feed(var m: IrcMsg, b: Int) -> Int []
+    if m.fresh
+        m.buf.clear()
+        m.fresh = false
+    if b == 10
+        if m.skipping
+            m.skipping = false
+            m.fresh = true
+            m.err = IRC_ERR_LONG
+            return IRC_FEED_ERROR
+        let n = m.buf.len()
+        if n > 0 and (m.buf[n - 1] as Int) == 13
+            let _ = m.buf.pop()
+        if m.buf.len() == 0
+            return IRC_FEED_NONE
+        m.fresh = true
+        let e = irc_parse(var m)
+        m.err = e
+        if e != IRC_OK
+            return IRC_FEED_ERROR
+        return IRC_FEED_MSG
+    if m.skipping
+        return IRC_FEED_NONE
+    if m.buf.len() >= IRC_LINE_CAP
+        m.skipping = true
+        m.buf.clear()
+        return IRC_FEED_NONE
+    let _ = m.buf.push((b & 0xFF) as u8)
+    IRC_FEED_NONE
+
+// Copy the octets from `a` to `b` of the line into `out`, which is cleared
+// first.  False, with `out` empty, when they do not fit.
+@tier(embedded)
+@no_alloc
+fn copy_span(var m: IrcMsg, a: Int, b: Int, var out: IrcText) -> Bool []
+    out.clear()
+    if b - a > IRC_TEXT_MAX
+        return false
+    for k in a..b
+        let _ = out.push(m.buf[k])
+    true
+
+// Whether the octets from `a` to `b` of the line are exactly `lit`.
+//
+// ```novo
+// use ircwire
+//
+// fn main() [io]
+//     var m = ircwire.irc_msg_new()
+//     let _ = m.buf.push(65 as u8)
+//     println("${ircwire.irc_span_is(var m, 0, 1, "A")}")   // true
+// ```
+pub @tier(embedded)
+@no_alloc
+fn irc_span_is(var m: IrcMsg, a: Int, b: Int, lit: Str) -> Bool []
+    let n = str.len(lit)
+    if b - a != n
+        return false
+    for k in 0..n
+        if (m.buf[a + k] as Int) != str.byte_at_or(lit, k, 0)
+            return false
+    true
+
+// Whether the command is `lit`, compared as written: IRC commands are sent in
+// capitals, and a numeric is its three digits.
+//
+// ```novo
+// use ircwire
+//
+// fn main() [io]
+//     var m = ircwire.irc_msg_new()
+//     for b in [80, 73, 78, 71]
+//         let _ = m.buf.push(b as u8)
+//     let _ = ircwire.irc_parse(var m)
+//     println("${ircwire.irc_cmd_is(var m, "PING")}")   // true
+// ```
+pub @tier(embedded)
+@no_alloc
+fn irc_cmd_is(var m: IrcMsg, lit: Str) -> Bool []
+    irc_span_is(var m, m.cmd0, m.cmd1, lit)
+
+// The command as a number from 0 to 999 when it is three digits, and -1
+// otherwise.
+//
+// ```novo
+// use ircwire
+//
+// fn main() [io]
+//     var m = ircwire.irc_msg_new()
+//     for b in [58, 115, 32, 52, 51, 51, 32, 42]
+//         let _ = m.buf.push(b as u8)
+//     let _ = ircwire.irc_parse(var m)
+//     println("${ircwire.irc_numeric(var m)}")   // 433
+// ```
+pub @tier(embedded)
+@no_alloc
+fn irc_numeric(var m: IrcMsg) -> Int []
+    if m.cmd1 - m.cmd0 != 3
+        return -1
+    var v = 0
+    for k in m.cmd0..m.cmd1
+        let c = m.buf[k] as Int
+        if c < '0' or c > '9'
+            return -1
+        v = v * 10 + (c - '0')
+    v
+
+// Copy the command into `out`.  False when it does not fit.
+//
+// ```novo
+// use ircwire
+//
+// fn main() [io]
+//     var m = ircwire.irc_msg_new()
+//     for b in [80, 73, 78, 71]
+//         let _ = m.buf.push(b as u8)
+//     let _ = ircwire.irc_parse(var m)
+//     var out: ircwire.IrcText = Vec.new()
+//     println("${ircwire.irc_cmd_into(var m, var out)} ${out.len()}")   // true 4
+// ```
+pub @tier(embedded)
+@no_alloc
+fn irc_cmd_into(var m: IrcMsg, var out: IrcText) -> Bool []
+    copy_span(var m, m.cmd0, m.cmd1, var out)
+
+// The number of parameters, the trailing one included.
+//
+// ```novo
+// use ircwire
+//
+// fn main() [io]
+//     var m = ircwire.irc_msg_new()
+//     for b in [65, 32, 98, 32, 58, 99, 32, 100]
+//         let _ = m.buf.push(b as u8)
+//     let _ = ircwire.irc_parse(var m)
+//     println("${ircwire.irc_param_count(var m)}")   // 2
+// ```
+pub @tier(embedded)
+@no_alloc
+fn irc_param_count(var m: IrcMsg) -> Int []
+    m.nparams
+
+// The length of parameter `i`, counting from 0, or -1 when there is none.
+//
+// ```novo
+// use ircwire
+//
+// fn main() [io]
+//     var m = ircwire.irc_msg_new()
+//     for b in [65, 32, 98, 99]
+//         let _ = m.buf.push(b as u8)
+//     let _ = ircwire.irc_parse(var m)
+//     println("${ircwire.irc_param_len(var m, 0)} ${ircwire.irc_param_len(var m, 1)}")   // 2 -1
+// ```
+pub @tier(embedded)
+@no_alloc
+fn irc_param_len(var m: IrcMsg, i: Int) -> Int []
+    if i < 0 or i >= m.nparams
+        return -1
+    m.p1[i] - m.p0[i]
+
+// Copy parameter `i` into `out`.  False when there is no such parameter or it
+// does not fit; `out` is then empty.
+//
+// ```novo
+// use ircwire
+//
+// fn main() [io]
+//     var m = ircwire.irc_msg_new()
+//     for b in [65, 32, 98, 99]
+//         let _ = m.buf.push(b as u8)
+//     let _ = ircwire.irc_parse(var m)
+//     var out: ircwire.IrcText = Vec.new()
+//     println("${ircwire.irc_param_into(var m, 0, var out)} ${out.len()}")   // true 2
+// ```
+pub @tier(embedded)
+@no_alloc
+fn irc_param_into(var m: IrcMsg, i: Int, var out: IrcText) -> Bool []
+    out.clear()
+    if i < 0 or i >= m.nparams
+        return false
+    copy_span(var m, m.p0[i], m.p1[i], var out)
+
+// Whether parameter `i` is exactly `lit`.
+//
+// ```novo
+// use ircwire
+//
+// fn main() [io]
+//     var m = ircwire.irc_msg_new()
+//     for b in [65, 32, 98, 99]
+//         let _ = m.buf.push(b as u8)
+//     let _ = ircwire.irc_parse(var m)
+//     println("${ircwire.irc_param_is(var m, 0, "bc")}")   // true
+// ```
+pub @tier(embedded)
+@no_alloc
+fn irc_param_is(var m: IrcMsg, i: Int, lit: Str) -> Bool []
+    if i < 0 or i >= m.nparams
+        return false
+    irc_span_is(var m, m.p0[i], m.p1[i], lit)
+
+// Whether the line has a prefix.
+//
+// ```novo
+// use ircwire
+//
+// fn main() [io]
+//     var m = ircwire.irc_msg_new()
+//     for b in [58, 120, 32, 65]
+//         let _ = m.buf.push(b as u8)
+//     let _ = ircwire.irc_parse(var m)
+//     println("${ircwire.irc_has_prefix(var m)}")   // true
+// ```
+pub @tier(embedded)
+@no_alloc
+fn irc_has_prefix(var m: IrcMsg) -> Bool []
+    m.has_prefix
+
+// Whether the prefix names a server rather than a user: it has no `!` and no
+// `@` and holds a dot (RFC 2812 section 2.3.1).
+//
+// ```novo
+// use ircwire
+//
+// fn main() [io]
+//     var m = ircwire.irc_msg_new()
+//     for b in [58, 97, 46, 98, 32, 65]
+//         let _ = m.buf.push(b as u8)
+//     let _ = ircwire.irc_parse(var m)
+//     println("${ircwire.irc_prefix_is_server(var m)}")   // true
+// ```
+pub @tier(embedded)
+@no_alloc
+fn irc_prefix_is_server(var m: IrcMsg) -> Bool []
+    if not m.has_prefix or m.bang >= 0 or m.at >= 0
+        return false
+    for k in m.pre0..m.pre1
+        if (m.buf[k] as Int) == '.'
+            return true
+    false
+
+// Copy the whole prefix, without its colon, into `out`.
+//
+// ```novo
+// use ircwire
+//
+// fn main() [io]
+//     var m = ircwire.irc_msg_new()
+//     for b in [58, 120, 32, 65]
+//         let _ = m.buf.push(b as u8)
+//     let _ = ircwire.irc_parse(var m)
+//     var out: ircwire.IrcText = Vec.new()
+//     println("${ircwire.irc_prefix_into(var m, var out)} ${out.len()}")   // true 1
+// ```
+pub @tier(embedded)
+@no_alloc
+fn irc_prefix_into(var m: IrcMsg, var out: IrcText) -> Bool []
+    out.clear()
+    if not m.has_prefix
+        return false
+    copy_span(var m, m.pre0, m.pre1, var out)
+
+// Copy the nick of the prefix, the part before a `!` or an `@`, into `out`.
+//
+// ```novo
+// use ircwire
+//
+// fn main() [io]
+//     var m = ircwire.irc_msg_new()
+//     for b in [58, 97, 33, 98, 64, 99, 32, 65]
+//         let _ = m.buf.push(b as u8)
+//     let _ = ircwire.irc_parse(var m)
+//     var out: ircwire.IrcText = Vec.new()
+//     println("${ircwire.irc_nick_into(var m, var out)} ${out.len()}")   // true 1
+// ```
+pub @tier(embedded)
+@no_alloc
+fn irc_nick_into(var m: IrcMsg, var out: IrcText) -> Bool []
+    out.clear()
+    if not m.has_prefix
+        return false
+    var e = m.pre1
+    if m.bang >= 0
+        e = m.bang
+    elif m.at >= 0
+        e = m.at
+    copy_span(var m, m.pre0, e, var out)
+
+// Copy the user of the prefix, between the `!` and the `@`, into `out`.  False
+// when the prefix has no `!`.
+//
+// ```novo
+// use ircwire
+//
+// fn main() [io]
+//     var m = ircwire.irc_msg_new()
+//     for b in [58, 97, 33, 98, 64, 99, 32, 65]
+//         let _ = m.buf.push(b as u8)
+//     let _ = ircwire.irc_parse(var m)
+//     var out: ircwire.IrcText = Vec.new()
+//     println("${ircwire.irc_user_into(var m, var out)} ${out.len()}")   // true 1
+// ```
+pub @tier(embedded)
+@no_alloc
+fn irc_user_into(var m: IrcMsg, var out: IrcText) -> Bool []
+    out.clear()
+    if not m.has_prefix or m.bang < 0
+        return false
+    var e = m.pre1
+    if m.at >= 0
+        e = m.at
+    copy_span(var m, m.bang + 1, e, var out)
+
+// Copy the host of the prefix, after the `@`, into `out`.  False when the
+// prefix has no `@`.
+//
+// ```novo
+// use ircwire
+//
+// fn main() [io]
+//     var m = ircwire.irc_msg_new()
+//     for b in [58, 97, 33, 98, 64, 99, 32, 65]
+//         let _ = m.buf.push(b as u8)
+//     let _ = ircwire.irc_parse(var m)
+//     var out: ircwire.IrcText = Vec.new()
+//     println("${ircwire.irc_host_into(var m, var out)} ${out.len()}")   // true 1
+// ```
+pub @tier(embedded)
+@no_alloc
+fn irc_host_into(var m: IrcMsg, var out: IrcText) -> Bool []
+    out.clear()
+    if not m.has_prefix or m.at < 0
+        return false
+    copy_span(var m, m.at + 1, m.pre1, var out)
+
+// ── Tags ────────────────────────────────────────────────────────────────
+
+// The position just after the tag that begins at `s`: the `;` or the end of
+// the tag data.
+@tier(embedded)
+@no_alloc
+fn tag_end(var m: IrcMsg, s: Int) -> Int []
+    for j in s..m.tag1
+        if (m.buf[j] as Int) == ';'
+            return j
+    m.tag1
+
+// The position of the first octet of the `k`th tag that has a key, counting
+// from 0, or -1.  An empty item between two semicolons is not a tag.
+@tier(embedded)
+@no_alloc
+fn tag_start(var m: IrcMsg, k: Int) -> Int []
+    if not m.has_tags
+        return -1
+    var item = 0
+    var i = m.tag0
+    for _s in 0..IRC_TAGS_MAX
+        if i >= m.tag1
+            return -1
+        if (m.buf[i] as Int) == ';'
+            i = i + 1
+        else
+            if item == k
+                return i
+            item = item + 1
+            i = tag_end(var m, i)
+    -1
+
+// The position of the `=` of the tag from `s` to `e`, or `e` when it has no
+// value.
+@tier(embedded)
+@no_alloc
+fn tag_eq(var m: IrcMsg, s: Int, e: Int) -> Int []
+    for j in s..e
+        if (m.buf[j] as Int) == '='
+            return j
+    e
+
+// Append the value from `a` to `b` of the line to `out`, undoing the escapes
+// of the message-tags specification: `\:` is `;`, `\s` a space, `\\` a
+// backslash, `\r` a CR and `\n` an LF.  A backslash before any other octet
+// is dropped and the octet kept, and a backslash at the end is dropped.
+// False when `out` is full.
+@tier(embedded)
+@no_alloc
+fn unescape_into(var m: IrcMsg, a: Int, b: Int, var out: IrcText) -> Bool []
+    var i = a
+    for _s in 0..IRC_TAGS_MAX
+        if i >= b
+            return true
+        var c = m.buf[i] as Int
+        if c == 92
+            i = i + 1
+            if i >= b
+                return true
+            let d = m.buf[i] as Int
+            c = d
+            if d == ':'
+                c = ';'
+            elif d == 's'
+                c = 32
+            elif d == 'r'
+                c = 13
+            elif d == 'n'
+                c = 10
+        if out.len() >= IRC_TEXT_MAX
+            return false
+        let _ = out.push(c as u8)
+        i = i + 1
+    true
+
+// The number of tags in the line.
+//
+// ```novo
+// use ircwire
+//
+// fn main() [io]
+//     var m = ircwire.irc_msg_new()
+//     for b in [64, 97, 59, 98, 61, 49, 32, 65]
+//         let _ = m.buf.push(b as u8)
+//     let _ = ircwire.irc_parse(var m)
+//     println("${ircwire.irc_tag_count(var m)}")   // 2
+// ```
+pub @tier(embedded)
+@no_alloc
+fn irc_tag_count(var m: IrcMsg) -> Int []
+    var n = 0
+    for k in 0..IRC_TAGS_MAX
+        if tag_start(var m, k) < 0
+            return n
+        n = n + 1
+    n
+
+// Copy the key and the unescaped value of the `k`th tag, counting from 0,
+// into `key` and `value`.  False when there is no such tag or it does not
+// fit.
+//
+// ```novo
+// use ircwire
+//
+// fn main() [io]
+//     var m = ircwire.irc_msg_new()
+//     for b in [64, 97, 61, 49, 32, 65]
+//         let _ = m.buf.push(b as u8)
+//     let _ = ircwire.irc_parse(var m)
+//     var key: ircwire.IrcText = Vec.new()
+//     var value: ircwire.IrcText = Vec.new()
+//     println("${ircwire.irc_tag_at(var m, 0, var key, var value)} ${key.len()} ${value.len()}")   // true 1 1
+// ```
+pub @tier(embedded)
+@no_alloc
+fn irc_tag_at(var m: IrcMsg, k: Int, var key: IrcText, var value: IrcText) -> Bool []
+    key.clear()
+    value.clear()
+    let s = tag_start(var m, k)
+    if s < 0
+        return false
+    let e = tag_end(var m, s)
+    let q = tag_eq(var m, s, e)
+    if not copy_span(var m, s, q, var key)
+        return false
+    if q < e
+        if not unescape_into(var m, q + 1, e, var value)
+            value.clear()
+            return false
+    true
+
+// Look for the tag called `key`, compared as written because tag names are
+// case-sensitive, and copy its unescaped value into `out`.  Answers the
+// length of the value, 0 for a tag with an empty value or none, or -1 when
+// there is no such tag.  When a key is sent twice the last one counts.
+//
+// ```novo
+// use ircwire
+//
+// fn main() [io]
+//     var m = ircwire.irc_msg_new()
+//     for b in [64, 97, 61, 120, 92, 115, 121, 32, 65]
+//         let _ = m.buf.push(b as u8)
+//     let _ = ircwire.irc_parse(var m)
+//     var out: ircwire.IrcText = Vec.new()
+//     println("${ircwire.irc_tag_find(var m, "a", var out)}")   // 3
+// ```
+pub @tier(embedded)
+@no_alloc
+fn irc_tag_find(var m: IrcMsg, key: Str, var out: IrcText) -> Int []
+    out.clear()
+    var found = -1
+    var val: IrcText = Vec.new()
+    for k in 0..IRC_TAGS_MAX
+        let s = tag_start(var m, k)
+        if s < 0
+            break
+        let e = tag_end(var m, s)
+        let q = tag_eq(var m, s, e)
+        if irc_span_is(var m, s, q, key)
+            val.clear()
+            if q < e
+                let _ = unescape_into(var m, q + 1, e, var val)
+            out.clear()
+            for j in 0..val.len()
+                let _ = out.push(val[j])
+            found = out.len()
+    found
+
+// ── Building ────────────────────────────────────────────────────────────
+
+// Append one octet to the line being built, if there is room and no fault
+// yet.
+@tier(embedded)
+@no_alloc
+fn tx_put(var t: IrcTx, b: Int) []
+    if t.err != IRC_OK
+        return
+    if t.q.len() >= IRC_OUT_CAP
+        t.err = IRC_ERR_FULL
+        return
+    let _ = t.q.push((b & 0xFF) as u8)
+
+// Append the octets of `s`, refusing a NUL, a CR or an LF, and a space when
+// `spaces` is false.
+@tier(embedded)
+@no_alloc
+fn tx_put_str(var t: IrcTx, s: Str, spaces: Bool) []
+    for k in 0..str.len(s)
+        let c = str.byte_at_or(s, k, 0)
+        if c == 0 or c == 13 or c == 10 or (c == 32 and not spaces)
+            t.err = IRC_ERR_ARG
+            return
+        tx_put(var t, c)
+
+// Append the octets of `text`, refusing the same.
+@tier(embedded)
+@no_alloc
+fn tx_put_text(var t: IrcTx, var text: IrcText, spaces: Bool) []
+    for k in 0..text.len()
+        let c = text[k] as Int
+        if c == 0 or c == 13 or c == 10 or (c == 32 and not spaces)
+            t.err = IRC_ERR_ARG
+            return
+        tx_put(var t, c)
+
+// Begin a line.  The queue keeps the octets already in it; a line begun while
+// another is unfinished replaces it.
+//
+// ```novo
+// use ircwire
+//
+// fn main() [io]
+//     var t = ircwire.irc_tx_new()
+//     ircwire.irc_tx_begin(var t)
+//     ircwire.irc_tx_cmd(var t, "QUIT")
+//     println("${ircwire.irc_tx_end(var t)} ${ircwire.irc_tx_pending(var t)}")   // 0 6
+// ```
+pub @tier(embedded)
+@no_alloc
+fn irc_tx_begin(var t: IrcTx) []
+    if t.head >= t.q.len()
+        t.q.clear()
+        t.head = 0
+    t.mark = t.q.len()
+    t.err = IRC_OK
+    t.ntags = 0
+    t.body0 = t.mark
+    t.has_prefix = false
+    t.has_cmd = false
+    t.nparams = 0
+    t.closed = false
+
+// Add a tag to the line, before its command.  `value` is escaped and may be
+// empty, which writes the tag without `=`.  `key` is refused when it is empty
+// or holds a space, a semicolon, an `=`, a NUL, a CR or an LF.
+//
+// ```novo
+// use ircwire
+//
+// fn main() [io]
+//     var t = ircwire.irc_tx_new()
+//     ircwire.irc_tx_begin(var t)
+//     ircwire.irc_tx_tag(var t, "+draft/reply", "a b")
+//     ircwire.irc_tx_cmd(var t, "TAGMSG")
+//     println("${ircwire.irc_tx_end(var t)} ${ircwire.irc_tx_pending(var t)}")   // 0 29
+// ```
+pub @tier(embedded)
+@no_alloc
+fn irc_tx_tag(var t: IrcTx, key: Str, value: Str) []
+    if t.has_cmd
+        t.err = IRC_ERR_ARG
+    let n = str.len(key)
+    if n == 0
+        t.err = IRC_ERR_ARG
+    if t.ntags == 0
+        tx_put(var t, '@')
+    else
+        tx_put(var t, ';')
+    for k in 0..n
+        let c = str.byte_at_or(key, k, 0)
+        if c == ';' or c == '=' or c == 32 or c == 0 or c == 13 or c == 10
+            t.err = IRC_ERR_ARG
+        else
+            tx_put(var t, c)
+    if str.len(value) > 0
+        tx_put(var t, '=')
+        for k in 0..str.len(value)
+            let c = str.byte_at_or(value, k, 0)
+            if c == 0
+                t.err = IRC_ERR_ARG
+            elif c == 13
+                tx_put(var t, 92)
+                tx_put(var t, 'r')
+            elif c == 10
+                tx_put(var t, 92)
+                tx_put(var t, 'n')
+            elif c == ';'
+                tx_put(var t, 92)
+                tx_put(var t, ':')
+            elif c == 32
+                tx_put(var t, 92)
+                tx_put(var t, 's')
+            elif c == 92
+                tx_put(var t, 92)
+                tx_put(var t, 92)
+            else
+                tx_put(var t, c)
+    t.ntags = t.ntags + 1
+
+// Write a prefix, after the tags and before the command.  A client does not
+// send one; a bridge or a test that writes what a server sends does.  It is
+// refused when empty, when it holds a space, a NUL, a CR or an LF, when it
+// comes twice, or when the command is already written.
+//
+// ```novo
+// use ircwire
+//
+// fn main() [io]
+//     var t = ircwire.irc_tx_new()
+//     ircwire.irc_tx_begin(var t)
+//     ircwire.irc_tx_prefix(var t, "irc.example.com")
+//     ircwire.irc_tx_cmd(var t, "PING")
+//     println("${ircwire.irc_tx_end(var t)} ${ircwire.irc_tx_pending(var t)}")   // 0 23
+// ```
+pub @tier(embedded)
+@no_alloc
+fn irc_tx_prefix(var t: IrcTx, prefix: Str) []
+    if t.has_cmd or t.has_prefix or str.len(prefix) == 0
+        t.err = IRC_ERR_ARG
+        return
+    if t.ntags > 0
+        tx_put(var t, 32)
+    t.body0 = t.q.len()
+    tx_put(var t, ':')
+    tx_put_str(var t, prefix, false)
+    t.has_prefix = true
+
+// Write the command.  It is refused when empty or when it holds a space, a
+// NUL, a CR or an LF, or when it comes twice.
+//
+// ```novo
+// use ircwire
+//
+// fn main() [io]
+//     var t = ircwire.irc_tx_new()
+//     ircwire.irc_tx_begin(var t)
+//     ircwire.irc_tx_cmd(var t, "NICK")
+//     ircwire.irc_tx_param(var t, "bob")
+//     println("${ircwire.irc_tx_end(var t)}")   // 0
+// ```
+pub @tier(embedded)
+@no_alloc
+fn irc_tx_cmd(var t: IrcTx, cmd: Str) []
+    if t.has_cmd or str.len(cmd) == 0
+        t.err = IRC_ERR_ARG
+        return
+    if t.has_prefix
+        tx_put(var t, 32)
+    elif t.ntags > 0
+        tx_put(var t, 32)
+        t.body0 = t.q.len()
+    else
+        t.body0 = t.q.len()
+    tx_put_str(var t, cmd, false)
+    t.has_cmd = true
+
+// Write a parameter that is not the last: it is refused when empty, when it
+// begins with a colon, when it holds a space, a NUL, a CR or an LF, when the
+// command is not yet written, after the trailing parameter, or as a sixteenth.
+//
+// ```novo
+// use ircwire
+//
+// fn main() [io]
+//     var t = ircwire.irc_tx_new()
+//     ircwire.irc_tx_begin(var t)
+//     ircwire.irc_tx_cmd(var t, "JOIN")
+//     ircwire.irc_tx_param(var t, "#novo")
+//     println("${ircwire.irc_tx_end(var t)} ${ircwire.irc_tx_pending(var t)}")   // 0 12
+// ```
+pub @tier(embedded)
+@no_alloc
+fn irc_tx_param(var t: IrcTx, p: Str) []
+    if not t.has_cmd or t.closed or t.nparams >= IRC_PARAMS_MAX or str.len(p) == 0
+        t.err = IRC_ERR_ARG
+        return
+    if str.byte_at_or(p, 0, 0) == ':'
+        t.err = IRC_ERR_ARG
+        return
+    tx_put(var t, 32)
+    tx_put_str(var t, p, false)
+    t.nparams = t.nparams + 1
+
+// The same as `irc_tx_param`, for text held in a buffer.
+//
+// ```novo
+// use ircwire
+//
+// fn main() [io]
+//     var t = ircwire.irc_tx_new()
+//     var text: ircwire.IrcText = Vec.new()
+//     let _ = text.push(120 as u8)
+//     ircwire.irc_tx_begin(var t)
+//     ircwire.irc_tx_cmd(var t, "JOIN")
+//     ircwire.irc_tx_param_bytes(var t, var text)
+//     println("${ircwire.irc_tx_end(var t)}")   // 0
+// ```
+pub @tier(embedded)
+@no_alloc
+fn irc_tx_param_bytes(var t: IrcTx, var p: IrcText) []
+    if not t.has_cmd or t.closed or t.nparams >= IRC_PARAMS_MAX or p.len() == 0
+        t.err = IRC_ERR_ARG
+        return
+    if (p[0] as Int) == ':'
+        t.err = IRC_ERR_ARG
+        return
+    tx_put(var t, 32)
+    tx_put_text(var t, var p, false)
+    t.nparams = t.nparams + 1
+
+// Write the last parameter, with its colon.  It may be empty and may hold
+// spaces and colons; a NUL, a CR or an LF is refused.
+//
+// ```novo
+// use ircwire
+//
+// fn main() [io]
+//     var t = ircwire.irc_tx_new()
+//     ircwire.irc_tx_begin(var t)
+//     ircwire.irc_tx_cmd(var t, "QUIT")
+//     ircwire.irc_tx_trailing(var t, "gone fishing")
+//     println("${ircwire.irc_tx_end(var t)} ${ircwire.irc_tx_pending(var t)}")   // 0 20
+// ```
+pub @tier(embedded)
+@no_alloc
+fn irc_tx_trailing(var t: IrcTx, p: Str) []
+    if not t.has_cmd or t.closed or t.nparams >= IRC_PARAMS_MAX
+        t.err = IRC_ERR_ARG
+        return
+    tx_put(var t, 32)
+    tx_put(var t, ':')
+    tx_put_str(var t, p, true)
+    t.closed = true
+
+// The same as `irc_tx_trailing`, for text held in a buffer.
+//
+// ```novo
+// use ircwire
+//
+// fn main() [io]
+//     var t = ircwire.irc_tx_new()
+//     var text: ircwire.IrcText = Vec.new()
+//     let _ = text.push(104 as u8)
+//     ircwire.irc_tx_begin(var t)
+//     ircwire.irc_tx_cmd(var t, "QUIT")
+//     ircwire.irc_tx_trailing_bytes(var t, var text)
+//     println("${ircwire.irc_tx_end(var t)}")   // 0
+// ```
+pub @tier(embedded)
+@no_alloc
+fn irc_tx_trailing_bytes(var t: IrcTx, var p: IrcText) []
+    if not t.has_cmd or t.closed or t.nparams >= IRC_PARAMS_MAX
+        t.err = IRC_ERR_ARG
+        return
+    tx_put(var t, 32)
+    tx_put(var t, ':')
+    tx_put_text(var t, var p, true)
+    t.closed = true
+
+// End the line with CRLF.  Answers `IRC_OK`, or the first fault of the line
+// (`IRC_ERR_ARG`, `IRC_ERR_FULL`), or `IRC_ERR_COMMAND` when there was no
+// command, or `IRC_ERR_LONG` when the line without its tags is over 512
+// octets with its CRLF.  A refused line is taken off the queue and counted in
+// `lost`.
+//
+// ```novo
+// use ircwire
+//
+// fn main() [io]
+//     var t = ircwire.irc_tx_new()
+//     ircwire.irc_tx_begin(var t)
+//     println("${ircwire.irc_tx_end(var t)} ${t.lost}")   // 6 1
+// ```
+pub @tier(embedded)
+@no_alloc
+fn irc_tx_end(var t: IrcTx) -> Int []
+    if t.err == IRC_OK and not t.has_cmd
+        t.err = IRC_ERR_COMMAND
+    if t.err == IRC_OK and t.q.len() - t.body0 + 2 > IRC_BODY_MAX
+        t.err = IRC_ERR_LONG
+    tx_put(var t, 13)
+    tx_put(var t, 10)
+    if t.err == IRC_OK
+        return IRC_OK
+    let extra = t.q.len() - t.mark
+    for _k in 0..extra
+        let _ = t.q.pop()
+    t.lost = t.lost + 1
+    t.err
+
+// The number of octets waiting to be sent.
+//
+// ```novo
+// use ircwire
+//
+// fn main() [io]
+//     let t = ircwire.irc_tx_new()
+//     println("${ircwire.irc_tx_pending(var t)}")   // 0
+// ```
+pub @tier(embedded)
+@no_alloc
+fn irc_tx_pending(var t: IrcTx) -> Int []
+    t.q.len() - t.head
+
+// Take the next octet to send, or -1 when the queue is empty.
+//
+// ```novo
+// use ircwire
+//
+// fn main() [io]
+//     var t = ircwire.irc_tx_new()
+//     ircwire.irc_tx_begin(var t)
+//     ircwire.irc_tx_cmd(var t, "QUIT")
+//     let _ = ircwire.irc_tx_end(var t)
+//     println("${ircwire.irc_tx_next(var t)}")   // 81
+// ```
+pub @tier(embedded)
+@no_alloc
+fn irc_tx_next(var t: IrcTx) -> Int []
+    if t.head >= t.q.len()
+        return -1
+    let b = t.q[t.head] as Int
+    t.head = t.head + 1
+    b

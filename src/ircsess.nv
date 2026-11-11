@@ -1,0 +1,886 @@
+// ircsess.nv — one IRC client connection as a step a caller drives, with no
+// allocation.
+//
+// `[]` THROUGHOUT and `@tier(embedded)` on all of it.  An `IrcClient` is a
+// `@value` the caller holds in a `var`.  The caller moves the bytes: it gives
+// each byte it reads from the connection to `irc_rx_byte`, writes the bytes
+// `irc_next` hands back, and sends commands with the functions below, which
+// queue lines.  The session owns no socket and no clock.  It answers by
+// itself what a client has to answer, and it hands every message it reads
+// to the caller after it has done so.
+//
+// REGISTERING.  `irc_connect` queues, in this order, `PASS` when a password
+// was set, `CAP LS 302` when any capability or SASL was asked for, `NICK` and
+// `USER`.  The server's reply to CAP LS (which may be in several lines, each
+// but the last with a `*`) is read, and the capabilities that are both
+// offered and asked for with `irc_want_caps` are requested in one `CAP REQ`.
+// The ACK ends the negotiation with `CAP END`; with SASL on and `irc_set_sasl`
+// called, it starts `AUTHENTICATE PLAIN` instead, sends the credentials when
+// the server answers `AUTHENTICATE +` (`ircsasl`), and ends the negotiation
+// when 903 or one of 904 to 907 comes.  A NAK also ends it.  Registration is
+// complete at 001, `IRC_EV_REGISTERED`.
+//
+// THE NICK IN USE.  A 433 before 001 is answered with a new `NICK`: the nick
+// with an underscore added, or, when it already has the longest length the
+// server allows, with its last octet replaced by a digit.  Nine tries are
+// made; the tenth 433 is reported as a message and nothing is sent.
+//
+// KEEPING ALIVE.  A `PING` is answered with a `PONG` carrying its token.
+//
+// LIMITS.  A line is at most 512 octets with its CRLF, and the queue holds
+// 1,024.  A command that does not fit is refused with `IRC_ERR_LONG` or
+// `IRC_ERR_FULL`, and nothing of it is queued.  A line over the buffer is
+// dropped and reported as `IRC_EV_ERROR`; the session goes on at the next
+// line.
+//
+// WHAT THE CALLER OWNS: the connection, TLS, the clock and so the timing of
+// PING, the reconnection, and the answer to every message that is not
+// registration.
+
+use std.str
+use ircctcp
+use ircmap
+use ircnum
+use ircsasl
+use ircsupport
+use ircwire
+
+// The session has not connected.
+pub const IRC_ST_NEW = 0
+// The registration was sent and 001 has not come.
+pub const IRC_ST_REGISTERING = 1
+// 001 came; the client is registered.
+pub const IRC_ST_ONLINE = 2
+// The server sent ERROR, or the client sent QUIT.
+pub const IRC_ST_CLOSED = 3
+
+// The call is not allowed in this state.
+pub const IRC_ERR_STATE = 11
+
+// `irc_rx_byte`: nothing to report.
+pub const IRC_EV_NONE = 0
+// `irc_rx_byte`: a message in `c.rx` that the session did not answer.
+pub const IRC_EV_MSG = 1
+// `irc_rx_byte`: 001, registration is complete.
+pub const IRC_EV_REGISTERED = 2
+// `irc_rx_byte`: a PING, answered with a PONG.
+pub const IRC_EV_PING = 3
+// `irc_rx_byte`: a CAP message, read; `c.cap_on` and `c.cap_offered` say what holds.
+pub const IRC_EV_CAP = 4
+// `irc_rx_byte`: a 433 before registration, answered with a new nick in `c.nick`.
+pub const IRC_EV_NICK_RETRY = 5
+// `irc_rx_byte`: 903, SASL succeeded.
+pub const IRC_EV_SASL_OK = 6
+// `irc_rx_byte`: 904 to 907, SASL failed.
+pub const IRC_EV_SASL_FAIL = 7
+// `irc_rx_byte`: a line was dropped; `c.rx.err` says why.
+pub const IRC_EV_ERROR = 8
+// `irc_rx_byte`: the server sent ERROR and the session is closed.
+pub const IRC_EV_CLOSED = 9
+// `irc_rx_byte`: a 005 line, read into `c.isup`.
+pub const IRC_EV_ISUPPORT = 10
+
+// The capability `multi-prefix`.
+pub const IRC_CAP_MULTI_PREFIX = 1
+// The capability `away-notify`.
+pub const IRC_CAP_AWAY_NOTIFY = 2
+// The capability `account-notify`.
+pub const IRC_CAP_ACCOUNT_NOTIFY = 4
+// The capability `account-tag`.
+pub const IRC_CAP_ACCOUNT_TAG = 8
+// The capability `server-time`.
+pub const IRC_CAP_SERVER_TIME = 16
+// The capability `message-tags`.
+pub const IRC_CAP_MESSAGE_TAGS = 32
+// The capability `echo-message`.
+pub const IRC_CAP_ECHO_MESSAGE = 64
+// The capability `batch`.
+pub const IRC_CAP_BATCH = 128
+// The capability `extended-join`.
+pub const IRC_CAP_EXTENDED_JOIN = 256
+// The capability `sasl`.
+pub const IRC_CAP_SASL = 512
+// The capability `cap-notify`.
+pub const IRC_CAP_CAP_NOTIFY = 1024
+// The capability `userhost-in-names`.
+pub const IRC_CAP_USERHOST_IN_NAMES = 2048
+// The capability `invite-notify`.
+pub const IRC_CAP_INVITE_NOTIFY = 4096
+// The capability `chghost`.
+pub const IRC_CAP_CHGHOST = 8192
+// The capability `setname`.
+pub const IRC_CAP_SETNAME = 16384
+// The capability `labeled-response`.
+pub const IRC_CAP_LABELED_RESPONSE = 32768
+
+// The number of capabilities this module names: 16.
+pub const IRC_CAP_COUNT = 16
+
+// The tries at a free nick before giving up: 9.
+pub const IRC_NICK_TRIES = 9
+
+// One client connection.
+//
+// The fields are readable and are not for writing; the functions of this
+// module are the only writers.
+pub @value
+struct IrcClient
+    // One of the `IRC_ST_` values.
+    state: Int
+    // The fault in the arguments given to `irc_client` or a setter, or 0.
+    err: Int
+    // The line being read, and the last one read.
+    rx: IrcMsg
+    // The octets waiting to be sent.
+    tx: IrcTx
+    // What the server announced in 005.
+    isup: IrcSupport
+    // The nick in use.
+    nick: IrcSmall
+    user: IrcSmall
+    real: IrcSmall
+    password: IrcSmall
+    sasl_user: IrcSmall
+    sasl_pass: IrcSmall
+    // The capabilities asked for, offered by the server, and in force: a bit
+    // each, the `IRC_CAP_` values.
+    cap_want: Int
+    cap_offered: Int
+    cap_on: Int
+    // Whether CAP END has been sent.
+    cap_end_sent: Bool
+    // Whether a CAP REQ has not been answered.
+    cap_req_pending: Bool
+    // Whether AUTHENTICATE PLAIN was sent and the server's `+` is awaited.
+    sasl_wait: Bool
+    // The nicks tried after a 433.
+    nick_tries: Int
+
+// Copy the octets of `s` into `out`, which is cleared first.  False, with
+// `out` empty, when `s` does not fit in 64 octets, or holds a NUL, a CR or an
+// LF, or holds a space and `spaces` is false.
+@tier(embedded)
+@no_alloc
+fn set_small(var out: IrcSmall, s: Str, spaces: Bool) -> Bool []
+    out.clear()
+    if str.len(s) > 64
+        return false
+    for k in 0..str.len(s)
+        let c = str.byte_at_or(s, k, 0)
+        if c == 0 or c == 13 or c == 10 or (c == 32 and not spaces)
+            out.clear()
+            return false
+        let _ = out.push(c as u8)
+    true
+
+// A client that has not connected, with its nick, its user name and its real
+// name.  Each is at most 64 octets; the nick and the user name have no space
+// in them, and none has a NUL, a CR or an LF.  An argument that is refused
+// leaves `err` at `IRC_ERR_ARG`, and `irc_connect` then refuses too.
+//
+// ```novo
+// use ircsess
+//
+// fn main() [io]
+//     let c = ircsess.irc_client("bob", "bob", "Bob Jones")
+//     println("${c.state} ${c.err} ${c.nick.len()}")   // 0 0 3
+// ```
+pub @tier(embedded)
+@no_alloc
+fn irc_client(nick: Str, user: Str, real: Str) -> IrcClient []
+    var nick_b: IrcSmall = Vec.new()
+    var user_b: IrcSmall = Vec.new()
+    var real_b: IrcSmall = Vec.new()
+    var err = IRC_OK
+    if str.len(nick) == 0 or str.len(user) == 0
+        err = IRC_ERR_ARG
+    if not set_small(var nick_b, nick, false) or not set_small(var user_b, user, false)
+        err = IRC_ERR_ARG
+    if not set_small(var real_b, real, true)
+        err = IRC_ERR_ARG
+    IrcClient { state: IRC_ST_NEW, err: err, rx: ircwire.irc_msg_new(), tx: ircwire.irc_tx_new(),
+                isup: ircsupport.irc_support_new(), nick: nick_b, user: user_b, real: real_b,
+                password: Vec.new(), sasl_user: Vec.new(), sasl_pass: Vec.new(), cap_want: 0,
+                cap_offered: 0, cap_on: 0, cap_end_sent: false, cap_req_pending: false,
+                sasl_wait: false, nick_tries: 0 }
+
+// Set the connection password, sent as `PASS` before `NICK` (RFC 2812
+// section 3.1.1).  At most 64 octets, without a space.
+//
+// ```novo
+// use ircsess
+//
+// fn main() [io]
+//     var c = ircsess.irc_client("bob", "bob", "Bob")
+//     ircsess.irc_set_pass(var c, "secret")
+//     println("${c.password.len()}")   // 6
+// ```
+pub @tier(embedded)
+@no_alloc
+fn irc_set_pass(var c: IrcClient, password: Str) []
+    if not set_small(var c.password, password, false)
+        c.err = IRC_ERR_ARG
+
+// Ask for the capabilities in `mask`, a sum of `IRC_CAP_` values, when the
+// server offers them.
+//
+// ```novo
+// use ircsess
+//
+// fn main() [io]
+//     var c = ircsess.irc_client("bob", "bob", "Bob")
+//     ircsess.irc_want_caps(var c, ircsess.IRC_CAP_SERVER_TIME + ircsess.IRC_CAP_MESSAGE_TAGS)
+//     println("${c.cap_want}")   // 48
+// ```
+pub @tier(embedded)
+@no_alloc
+fn irc_want_caps(var c: IrcClient, mask: Int) []
+    c.cap_want = c.cap_want | mask
+
+// Log in with SASL PLAIN as `authcid` with `passwd`, which asks for the `sasl`
+// capability.  Each is at most 64 octets and holds no NUL.
+//
+// ```novo
+// use ircsess
+//
+// fn main() [io]
+//     var c = ircsess.irc_client("bob", "bob", "Bob")
+//     ircsess.irc_set_sasl(var c, "bob", "pw")
+//     println("${c.cap_want}")   // 512
+// ```
+pub @tier(embedded)
+@no_alloc
+fn irc_set_sasl(var c: IrcClient, authcid: Str, passwd: Str) []
+    if str.len(authcid) == 0 or not set_small(var c.sasl_user, authcid, true) or not set_small(var c.sasl_pass, passwd, true)
+        c.err = IRC_ERR_ARG
+    c.cap_want = c.cap_want | IRC_CAP_SASL
+
+// Copy a small buffer into a text buffer.
+@tier(embedded)
+@no_alloc
+fn text_of(var s: IrcSmall, var out: IrcText) []
+    out.clear()
+    for k in 0..s.len()
+        let _ = out.push(s[k])
+
+// Queue the registration: `PASS`, `CAP LS 302`, `NICK` and `USER <user> 0 *
+// :<real>`.  Answers `IRC_OK`, `c.err` when an argument was refused,
+// `IRC_ERR_STATE` when the session has connected already, or the fault of a
+// line.
+//
+// ```novo
+// use ircsess
+// use ircview
+//
+// fn main() [io]
+//     var c = ircsess.irc_client("bob", "bob", "Bob Jones")
+//     println("${ircsess.irc_connect(var c)}")   // 0
+//     println(ircview.irc_tx_str(var c.tx))   // NICK bob\r\nUSER bob 0 * :Bob Jones\r\n
+// ```
+pub @tier(embedded)
+@no_alloc
+fn irc_connect(var c: IrcClient) -> Int []
+    if c.err != IRC_OK
+        return c.err
+    if c.state != IRC_ST_NEW
+        return IRC_ERR_STATE
+    var t: IrcText = Vec.new()
+    if c.password.len() > 0
+        text_of(var c.password, var t)
+        ircwire.irc_tx_begin(var c.tx)
+        ircwire.irc_tx_cmd(var c.tx, "PASS")
+        ircwire.irc_tx_param_bytes(var c.tx, var t)
+        let r = ircwire.irc_tx_end(var c.tx)
+        if r != IRC_OK
+            return r
+    if c.cap_want != 0
+        ircwire.irc_tx_begin(var c.tx)
+        ircwire.irc_tx_cmd(var c.tx, "CAP")
+        ircwire.irc_tx_param(var c.tx, "LS")
+        ircwire.irc_tx_param(var c.tx, "302")
+        let r = ircwire.irc_tx_end(var c.tx)
+        if r != IRC_OK
+            return r
+    text_of(var c.nick, var t)
+    ircwire.irc_tx_begin(var c.tx)
+    ircwire.irc_tx_cmd(var c.tx, "NICK")
+    ircwire.irc_tx_param_bytes(var c.tx, var t)
+    var r = ircwire.irc_tx_end(var c.tx)
+    if r != IRC_OK
+        return r
+    text_of(var c.user, var t)
+    ircwire.irc_tx_begin(var c.tx)
+    ircwire.irc_tx_cmd(var c.tx, "USER")
+    ircwire.irc_tx_param_bytes(var c.tx, var t)
+    ircwire.irc_tx_param(var c.tx, "0")
+    ircwire.irc_tx_param(var c.tx, "*")
+    text_of(var c.real, var t)
+    ircwire.irc_tx_trailing_bytes(var c.tx, var t)
+    r = ircwire.irc_tx_end(var c.tx)
+    if r == IRC_OK
+        c.state = IRC_ST_REGISTERING
+    r
+
+// The name of capability number `i`, from 0 to 15.
+@tier(embedded)
+@no_alloc
+fn cap_name(i: Int) -> Str []
+    match i
+        0 => "multi-prefix"
+        1 => "away-notify"
+        2 => "account-notify"
+        3 => "account-tag"
+        4 => "server-time"
+        5 => "message-tags"
+        6 => "echo-message"
+        7 => "batch"
+        8 => "extended-join"
+        9 => "sasl"
+        10 => "cap-notify"
+        11 => "userhost-in-names"
+        12 => "invite-notify"
+        13 => "chghost"
+        14 => "setname"
+        _ => "labeled-response"
+
+// The capability bit of a name from `a` to `b` of the line, or 0.
+@tier(embedded)
+@no_alloc
+fn cap_bit(var m: IrcMsg, a: Int, b: Int) -> Int []
+    for i in 0..IRC_CAP_COUNT
+        if ircwire.irc_span_is(var m, a, b, cap_name(i))
+            return 1 << i
+    0
+
+// Whether the value of a capability, from `a` to `b` of the line, lists the
+// mechanism PLAIN in its comma-separated list.
+@tier(embedded)
+@no_alloc
+fn lists_plain(var m: IrcMsg, a: Int, b: Int) -> Bool []
+    var from = a
+    for k in a..b + 1
+        if k == b or (m.buf[k] as Int) == ','
+            if ircwire.irc_span_is(var m, from, k, "PLAIN")
+                return true
+            from = k + 1
+    false
+
+// The capabilities named in parameter `i`, as a mask.  A name that begins with
+// `-` is counted only when `removed` is true, and only then.  A `sasl` that
+// has a value is counted only if the value lists PLAIN.
+@tier(embedded)
+@no_alloc
+fn caps_in(var m: IrcMsg, i: Int, removed: Bool) -> Int []
+    if i < 0 or i >= m.nparams
+        return 0
+    var mask = 0
+    var from = m.p0[i]
+    let end = m.p1[i]
+    for k in from..end + 1
+        if k == end or (m.buf[k] as Int) == 32
+            var a = from
+            var minus = false
+            if a < k and (m.buf[a] as Int) == '-'
+                minus = true
+                a = a + 1
+            var eq = k
+            for j in a..k
+                if (m.buf[j] as Int) == '='
+                    eq = j
+                    break
+            let bit = cap_bit(var m, a, eq)
+            var plain_missing = false
+            if bit == IRC_CAP_SASL and eq < k and not lists_plain(var m, eq + 1, k)
+                plain_missing = true
+            if bit != 0 and minus == removed and not plain_missing
+                mask = mask | bit
+            from = k + 1
+    mask
+
+// Queue `CAP END`, once, while registering.
+@tier(embedded)
+@no_alloc
+fn cap_end(var c: IrcClient) []
+    if c.cap_end_sent or c.state != IRC_ST_REGISTERING
+        return
+    ircwire.irc_tx_begin(var c.tx)
+    ircwire.irc_tx_cmd(var c.tx, "CAP")
+    ircwire.irc_tx_param(var c.tx, "END")
+    let _ = ircwire.irc_tx_end(var c.tx)
+    c.cap_end_sent = true
+
+// The last reply to CAP LS is read: request what is wanted and offered, or
+// end the negotiation.
+@tier(embedded)
+@no_alloc
+fn ls_done(var c: IrcClient) []
+    let want = c.cap_offered & c.cap_want & ~c.cap_on
+    if want == 0
+        cap_end(var c)
+        return
+    var names: IrcText = Vec.new()
+    for i in 0..IRC_CAP_COUNT
+        if (want & (1 << i)) != 0
+            if names.len() > 0
+                let _ = names.push(32 as u8)
+            let n = cap_name(i)
+            for k in 0..str.len(n)
+                let _ = names.push(str.byte_at_or(n, k, 0) as u8)
+    ircwire.irc_tx_begin(var c.tx)
+    ircwire.irc_tx_cmd(var c.tx, "CAP")
+    ircwire.irc_tx_param(var c.tx, "REQ")
+    ircwire.irc_tx_trailing_bytes(var c.tx, var names)
+    if ircwire.irc_tx_end(var c.tx) == IRC_OK
+        c.cap_req_pending = true
+    else
+        cap_end(var c)
+
+// The reply to CAP REQ is an ACK: log in with SASL if it is in force and
+// credentials were set, or end the negotiation.
+@tier(embedded)
+@no_alloc
+fn ack_done(var c: IrcClient) []
+    c.cap_req_pending = false
+    if (c.cap_on & IRC_CAP_SASL) != 0 and c.sasl_user.len() > 0 and c.state == IRC_ST_REGISTERING
+        ircwire.irc_tx_begin(var c.tx)
+        ircwire.irc_tx_cmd(var c.tx, "AUTHENTICATE")
+        ircwire.irc_tx_param(var c.tx, "PLAIN")
+        if ircwire.irc_tx_end(var c.tx) == IRC_OK
+            c.sasl_wait = true
+            return
+    cap_end(var c)
+
+// Read a CAP message.
+@tier(embedded)
+@no_alloc
+fn on_cap(var c: IrcClient) []
+    let last = c.rx.nparams - 1
+    if ircwire.irc_param_is(var c.rx, 1, "LS")
+        c.cap_offered = c.cap_offered | caps_in(var c.rx, last, false)
+        let more = c.rx.nparams == 4 and ircwire.irc_param_is(var c.rx, 2, "*")
+        if not more
+            ls_done(var c)
+    elif ircwire.irc_param_is(var c.rx, 1, "ACK")
+        c.cap_on = (c.cap_on | caps_in(var c.rx, last, false)) & ~caps_in(var c.rx, last, true)
+        ack_done(var c)
+    elif ircwire.irc_param_is(var c.rx, 1, "NAK")
+        c.cap_req_pending = false
+        cap_end(var c)
+    elif ircwire.irc_param_is(var c.rx, 1, "NEW")
+        c.cap_offered = c.cap_offered | caps_in(var c.rx, last, false)
+    elif ircwire.irc_param_is(var c.rx, 1, "DEL")
+        let gone = caps_in(var c.rx, last, false)
+        c.cap_offered = c.cap_offered & ~gone
+        c.cap_on = c.cap_on & ~gone
+
+// The server asked for the SASL message: send PLAIN, an empty authorisation
+// identity, the user name and the password, each after a NUL.
+@tier(embedded)
+@no_alloc
+fn send_plain(var c: IrcClient) []
+    c.sasl_wait = false
+    var data: IrcText = Vec.new()
+    let _ = data.push(0 as u8)
+    for k in 0..c.sasl_user.len()
+        let _ = data.push(c.sasl_user[k])
+    let _ = data.push(0 as u8)
+    for k in 0..c.sasl_pass.len()
+        let _ = data.push(c.sasl_pass[k])
+    let _ = ircsasl.irc_tx_authenticate(var c.tx, var data)
+
+// Add a digit or an underscore to the nick and send it.
+@tier(embedded)
+@no_alloc
+fn retry_nick(var c: IrcClient) []
+    c.nick_tries = c.nick_tries + 1
+    if c.nick.len() < c.isup.nicklen and c.nick.len() < 64
+        let _ = c.nick.push('_' as u8)
+    else
+        c.nick[c.nick.len() - 1] = ('0' + c.nick_tries) as u8
+    var t: IrcText = Vec.new()
+    text_of(var c.nick, var t)
+    ircwire.irc_tx_begin(var c.tx)
+    ircwire.irc_tx_cmd(var c.tx, "NICK")
+    ircwire.irc_tx_param_bytes(var c.tx, var t)
+    let _ = ircwire.irc_tx_end(var c.tx)
+
+// Give the session one octet read from the connection.  Answers an `IRC_EV_`
+// value.  The session has answered what it answers by the time this returns;
+// the lines it queued are for `irc_next`.
+//
+// ```novo
+// use ircsess
+//
+// fn main() [io]
+//     var c = ircsess.irc_client("bob", "bob", "Bob")
+//     var ev = 0
+//     for b in [80, 73, 78, 71, 32, 120, 13, 10]
+//         ev = ircsess.irc_rx_byte(var c, b)
+//     println("${ev} ${c.tx.q.len()}")   // 3 9
+// ```
+pub @tier(embedded)
+@no_alloc
+fn irc_rx_byte(var c: IrcClient, b: Int) -> Int []
+    let f = ircwire.irc_feed(var c.rx, b)
+    if f == IRC_FEED_NONE
+        return IRC_EV_NONE
+    if f == IRC_FEED_ERROR
+        return IRC_EV_ERROR
+    let n = ircwire.irc_numeric(var c.rx)
+    if ircwire.irc_cmd_is(var c.rx, "PING")
+        var tok: IrcText = Vec.new()
+        let _ = ircwire.irc_param_into(var c.rx, c.rx.nparams - 1, var tok)
+        ircwire.irc_tx_begin(var c.tx)
+        ircwire.irc_tx_cmd(var c.tx, "PONG")
+        ircwire.irc_tx_trailing_bytes(var c.tx, var tok)
+        let _ = ircwire.irc_tx_end(var c.tx)
+        return IRC_EV_PING
+    if n == ircnum.RPL_WELCOME
+        c.state = IRC_ST_ONLINE
+        var who: IrcText = Vec.new()
+        if ircwire.irc_param_into(var c.rx, 0, var who) and who.len() <= 64
+            c.nick.clear()
+            for k in 0..who.len()
+                let _ = c.nick.push(who[k])
+        return IRC_EV_REGISTERED
+    if n == ircnum.RPL_ISUPPORT
+        let _ = ircsupport.irc_support_read(var c.isup, var c.rx)
+        return IRC_EV_ISUPPORT
+    if n == ircnum.ERR_NICKNAMEINUSE and c.state == IRC_ST_REGISTERING and c.nick_tries < IRC_NICK_TRIES
+        retry_nick(var c)
+        return IRC_EV_NICK_RETRY
+    if n == ircnum.RPL_SASLSUCCESS
+        cap_end(var c)
+        return IRC_EV_SASL_OK
+    if ircnum.irc_is_sasl_failure(n)
+        c.sasl_wait = false
+        cap_end(var c)
+        return IRC_EV_SASL_FAIL
+    if ircwire.irc_cmd_is(var c.rx, "CAP")
+        on_cap(var c)
+        return IRC_EV_CAP
+    if ircwire.irc_cmd_is(var c.rx, "AUTHENTICATE")
+        if c.sasl_wait and ircwire.irc_param_is(var c.rx, 0, "+")
+            send_plain(var c)
+        return IRC_EV_MSG
+    if ircwire.irc_cmd_is(var c.rx, "ERROR")
+        c.state = IRC_ST_CLOSED
+        return IRC_EV_CLOSED
+    if ircwire.irc_cmd_is(var c.rx, "NICK") and c.rx.nparams == 1
+        var who: IrcText = Vec.new()
+        var mine: IrcText = Vec.new()
+        text_of(var c.nick, var mine)
+        if ircwire.irc_nick_into(var c.rx, var who) and ircmap.irc_names_equal(var who, var mine, c.isup.casemapping)
+            let _ = ircwire.irc_param_into(var c.rx, 0, var who)
+            if who.len() <= 64
+                c.nick.clear()
+                for k in 0..who.len()
+                    let _ = c.nick.push(who[k])
+    IRC_EV_MSG
+
+// Take the next octet to send to the server, or -1 when nothing is queued.
+//
+// ```novo
+// use ircsess
+//
+// fn main() [io]
+//     var c = ircsess.irc_client("bob", "bob", "Bob")
+//     let _ = ircsess.irc_connect(var c)
+//     println("${ircsess.irc_next(var c)}")   // 78
+// ```
+pub @tier(embedded)
+@no_alloc
+fn irc_next(var c: IrcClient) -> Int []
+    ircwire.irc_tx_next(var c.tx)
+
+// The number of octets waiting to be sent.
+//
+// ```novo
+// use ircsess
+//
+// fn main() [io]
+//     var c = ircsess.irc_client("bob", "bob", "Bob")
+//     println("${ircsess.irc_pending(var c)}")   // 0
+// ```
+pub @tier(embedded)
+@no_alloc
+fn irc_pending(var c: IrcClient) -> Int []
+    ircwire.irc_tx_pending(var c.tx)
+
+// ── Commands ────────────────────────────────────────────────────────────
+
+// Queue `JOIN channel`, with the key when `key` is not empty.
+//
+// ```novo
+// use ircsess
+//
+// fn main() [io]
+//     var c = ircsess.irc_client("bob", "bob", "Bob")
+//     println("${ircsess.irc_join(var c, "#novo", "")} ${ircsess.irc_pending(var c)}")   // 0 12
+// ```
+pub @tier(embedded)
+@no_alloc
+fn irc_join(var c: IrcClient, channel: Str, key: Str) -> Int []
+    ircwire.irc_tx_begin(var c.tx)
+    ircwire.irc_tx_cmd(var c.tx, "JOIN")
+    ircwire.irc_tx_param(var c.tx, channel)
+    if str.len(key) > 0
+        ircwire.irc_tx_param(var c.tx, key)
+    ircwire.irc_tx_end(var c.tx)
+
+// Queue `PART channel`, with a reason when `reason` is not empty.
+//
+// ```novo
+// use ircsess
+//
+// fn main() [io]
+//     var c = ircsess.irc_client("bob", "bob", "Bob")
+//     println("${ircsess.irc_part(var c, "#novo", "bye")} ${ircsess.irc_pending(var c)}")   // 0 18
+// ```
+pub @tier(embedded)
+@no_alloc
+fn irc_part(var c: IrcClient, channel: Str, reason: Str) -> Int []
+    ircwire.irc_tx_begin(var c.tx)
+    ircwire.irc_tx_cmd(var c.tx, "PART")
+    ircwire.irc_tx_param(var c.tx, channel)
+    if str.len(reason) > 0
+        ircwire.irc_tx_trailing(var c.tx, reason)
+    ircwire.irc_tx_end(var c.tx)
+
+// Queue `PRIVMSG target :text`.
+//
+// ```novo
+// use ircsess
+//
+// fn main() [io]
+//     var c = ircsess.irc_client("bob", "bob", "Bob")
+//     println("${ircsess.irc_privmsg(var c, "#novo", "hello")} ${ircsess.irc_pending(var c)}")   // 0 24
+// ```
+pub @tier(embedded)
+@no_alloc
+fn irc_privmsg(var c: IrcClient, target: Str, text: Str) -> Int []
+    ircwire.irc_tx_begin(var c.tx)
+    ircwire.irc_tx_cmd(var c.tx, "PRIVMSG")
+    ircwire.irc_tx_param(var c.tx, target)
+    ircwire.irc_tx_trailing(var c.tx, text)
+    ircwire.irc_tx_end(var c.tx)
+
+// Queue `PRIVMSG target :text` for text held in a buffer.
+//
+// ```novo
+// use ircsess
+// use ircwire
+//
+// fn main() [io]
+//     var c = ircsess.irc_client("bob", "bob", "Bob")
+//     var t: ircwire.IrcText = Vec.new()
+//     let _ = t.push(104 as u8)
+//     println("${ircsess.irc_privmsg_bytes(var c, "#novo", var t)}")   // 0
+// ```
+pub @tier(embedded)
+@no_alloc
+fn irc_privmsg_bytes(var c: IrcClient, target: Str, var text: IrcText) -> Int []
+    ircwire.irc_tx_begin(var c.tx)
+    ircwire.irc_tx_cmd(var c.tx, "PRIVMSG")
+    ircwire.irc_tx_param(var c.tx, target)
+    ircwire.irc_tx_trailing_bytes(var c.tx, var text)
+    ircwire.irc_tx_end(var c.tx)
+
+// Queue `NOTICE target :text`.  A reply to a message is a NOTICE, so that
+// two clients cannot answer each other for ever.
+//
+// ```novo
+// use ircsess
+//
+// fn main() [io]
+//     var c = ircsess.irc_client("bob", "bob", "Bob")
+//     println("${ircsess.irc_notice(var c, "alice", "hi")} ${ircsess.irc_pending(var c)}")   // 0 21
+// ```
+pub @tier(embedded)
+@no_alloc
+fn irc_notice(var c: IrcClient, target: Str, text: Str) -> Int []
+    ircwire.irc_tx_begin(var c.tx)
+    ircwire.irc_tx_cmd(var c.tx, "NOTICE")
+    ircwire.irc_tx_param(var c.tx, target)
+    ircwire.irc_tx_trailing(var c.tx, text)
+    ircwire.irc_tx_end(var c.tx)
+
+// Queue `NOTICE target :text` for text held in a buffer.
+//
+// ```novo
+// use ircsess
+// use ircwire
+//
+// fn main() [io]
+//     var c = ircsess.irc_client("bob", "bob", "Bob")
+//     var t: ircwire.IrcText = Vec.new()
+//     let _ = t.push(104 as u8)
+//     println("${ircsess.irc_notice_bytes(var c, "alice", var t)}")   // 0
+// ```
+pub @tier(embedded)
+@no_alloc
+fn irc_notice_bytes(var c: IrcClient, target: Str, var text: IrcText) -> Int []
+    ircwire.irc_tx_begin(var c.tx)
+    ircwire.irc_tx_cmd(var c.tx, "NOTICE")
+    ircwire.irc_tx_param(var c.tx, target)
+    ircwire.irc_tx_trailing_bytes(var c.tx, var text)
+    ircwire.irc_tx_end(var c.tx)
+
+// Queue a CTCP request: a PRIVMSG whose text is the CTCP message `cmd arg`.
+//
+// ```novo
+// use ircsess
+//
+// fn main() [io]
+//     var c = ircsess.irc_client("bob", "bob", "Bob")
+//     println("${ircsess.irc_ctcp_request(var c, "alice", "VERSION", "")} ${ircsess.irc_pending(var c)}")   // 0 29
+// ```
+pub @tier(embedded)
+@no_alloc
+fn irc_ctcp_request(var c: IrcClient, target: Str, cmd: Str, arg: Str) -> Int []
+    var t: IrcText = Vec.new()
+    if not ircctcp.ctcp_encode_str(cmd, arg, var t)
+        return IRC_ERR_LONG
+    irc_privmsg_bytes(var c, target, var t)
+
+// Queue a CTCP reply: a NOTICE whose text is the CTCP message `cmd arg`.
+//
+// ```novo
+// use ircsess
+//
+// fn main() [io]
+//     var c = ircsess.irc_client("bob", "bob", "Bob")
+//     println("${ircsess.irc_ctcp_reply(var c, "alice", "PING", "123")} ${ircsess.irc_pending(var c)}")   // 0 29
+// ```
+pub @tier(embedded)
+@no_alloc
+fn irc_ctcp_reply(var c: IrcClient, target: Str, cmd: Str, arg: Str) -> Int []
+    var t: IrcText = Vec.new()
+    if not ircctcp.ctcp_encode_str(cmd, arg, var t)
+        return IRC_ERR_LONG
+    irc_notice_bytes(var c, target, var t)
+
+// Queue a `/me`: a CTCP ACTION in a PRIVMSG.
+//
+// ```novo
+// use ircsess
+//
+// fn main() [io]
+//     var c = ircsess.irc_client("bob", "bob", "Bob")
+//     println("${ircsess.irc_action(var c, "#novo", "waves")}")   // 0
+// ```
+pub @tier(embedded)
+@no_alloc
+fn irc_action(var c: IrcClient, target: Str, text: Str) -> Int []
+    irc_ctcp_request(var c, target, "ACTION", text)
+
+// Queue `TOPIC channel`, which asks for the topic.
+//
+// ```novo
+// use ircsess
+//
+// fn main() [io]
+//     var c = ircsess.irc_client("bob", "bob", "Bob")
+//     println("${ircsess.irc_topic_query(var c, "#novo")}")   // 0
+// ```
+pub @tier(embedded)
+@no_alloc
+fn irc_topic_query(var c: IrcClient, channel: Str) -> Int []
+    ircwire.irc_tx_begin(var c.tx)
+    ircwire.irc_tx_cmd(var c.tx, "TOPIC")
+    ircwire.irc_tx_param(var c.tx, channel)
+    ircwire.irc_tx_end(var c.tx)
+
+// Queue `TOPIC channel :text`, which sets the topic; an empty text clears it.
+//
+// ```novo
+// use ircsess
+//
+// fn main() [io]
+//     var c = ircsess.irc_client("bob", "bob", "Bob")
+//     println("${ircsess.irc_topic_set(var c, "#novo", "a topic")}")   // 0
+// ```
+pub @tier(embedded)
+@no_alloc
+fn irc_topic_set(var c: IrcClient, channel: Str, text: Str) -> Int []
+    ircwire.irc_tx_begin(var c.tx)
+    ircwire.irc_tx_cmd(var c.tx, "TOPIC")
+    ircwire.irc_tx_param(var c.tx, channel)
+    ircwire.irc_tx_trailing(var c.tx, text)
+    ircwire.irc_tx_end(var c.tx)
+
+// Queue `NAMES channel`.
+//
+// ```novo
+// use ircsess
+//
+// fn main() [io]
+//     var c = ircsess.irc_client("bob", "bob", "Bob")
+//     println("${ircsess.irc_names(var c, "#novo")}")   // 0
+// ```
+pub @tier(embedded)
+@no_alloc
+fn irc_names(var c: IrcClient, channel: Str) -> Int []
+    ircwire.irc_tx_begin(var c.tx)
+    ircwire.irc_tx_cmd(var c.tx, "NAMES")
+    ircwire.irc_tx_param(var c.tx, channel)
+    ircwire.irc_tx_end(var c.tx)
+
+// Queue `NICK nick`.  The nick in `c.nick` changes when the server's `NICK`
+// message for it comes back.
+//
+// ```novo
+// use ircsess
+//
+// fn main() [io]
+//     var c = ircsess.irc_client("bob", "bob", "Bob")
+//     println("${ircsess.irc_nick(var c, "robert")}")   // 0
+// ```
+pub @tier(embedded)
+@no_alloc
+fn irc_nick(var c: IrcClient, nick: Str) -> Int []
+    ircwire.irc_tx_begin(var c.tx)
+    ircwire.irc_tx_cmd(var c.tx, "NICK")
+    ircwire.irc_tx_param(var c.tx, nick)
+    ircwire.irc_tx_end(var c.tx)
+
+// Queue `PING :token`, to test the connection.  The server's PONG comes back
+// as a message.
+//
+// ```novo
+// use ircsess
+//
+// fn main() [io]
+//     var c = ircsess.irc_client("bob", "bob", "Bob")
+//     println("${ircsess.irc_ping(var c, "t1")}")   // 0
+// ```
+pub @tier(embedded)
+@no_alloc
+fn irc_ping(var c: IrcClient, token: Str) -> Int []
+    ircwire.irc_tx_begin(var c.tx)
+    ircwire.irc_tx_cmd(var c.tx, "PING")
+    ircwire.irc_tx_trailing(var c.tx, token)
+    ircwire.irc_tx_end(var c.tx)
+
+// Queue `QUIT`, with a reason when `reason` is not empty, and close the
+// session: nothing is sent or read after the queue is empty.
+//
+// ```novo
+// use ircsess
+//
+// fn main() [io]
+//     var c = ircsess.irc_client("bob", "bob", "Bob")
+//     let r = ircsess.irc_quit(var c, "gone")
+//     println("${r} ${c.state}")   // 0 3
+// ```
+pub @tier(embedded)
+@no_alloc
+fn irc_quit(var c: IrcClient, reason: Str) -> Int []
+    ircwire.irc_tx_begin(var c.tx)
+    ircwire.irc_tx_cmd(var c.tx, "QUIT")
+    if str.len(reason) > 0
+        ircwire.irc_tx_trailing(var c.tx, reason)
+    let r = ircwire.irc_tx_end(var c.tx)
+    if r == IRC_OK
+        c.state = IRC_ST_CLOSED
+    r

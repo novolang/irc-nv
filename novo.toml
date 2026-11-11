@@ -1,0 +1,17 @@
+[package]
+name        = "irc-nv"
+version     = "0.1.0"
+description = "IRC client protocol for novo-lang over bytes the caller moves."
+license     = "Apache-2.0"
+stability   = "experimental"
+category    = "networking"
+layer       = "core"
+tags        = ["irc"]
+repository  = "https://github.com/novolang/irc-nv"
+maintainers = ["novo-lang"]
+novo        = ">= 0.24.0"
+
+[docs.pages]
+"README.md" = "IRC"
+
+[dependencies]

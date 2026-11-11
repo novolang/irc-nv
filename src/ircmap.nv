@@ -1,0 +1,212 @@
+// ircmap.nv — how IRC compares nicknames and channel names.
+//
+// A nickname is the same nickname in capitals and in small letters, and the
+// rule for which letters are capitals belongs to the server.  RFC 1459
+// section 2.2 took the Scandinavian letters of the ISO 646 variant that
+// IRC began in: `{`, `|`, `}` and `~` are the small forms of `[`, `\`, `]`
+// and `^`.  Servers announce the rule they use in the CASEMAPPING token of
+// ISUPPORT (005):
+//
+//   `ascii`            A to Z are the capitals of a to z, and no more
+//   `rfc1459`          the above, and `[` `]` `\` `~` are the capitals of
+//                      `{` `}` `|` `^`
+//   `rfc1459-strict`   as `rfc1459` without the pair `~` and `^`, which RFC
+//                      1459 section 2.2 does not name
+//
+// The functions compare and fold octets, so that a name is never converted
+// to a string to be compared.
+
+use std.str
+use ircwire
+
+// The mapping `ascii`.
+pub const IRC_CM_ASCII = 0
+// The mapping `rfc1459`.
+pub const IRC_CM_RFC1459 = 1
+// The mapping `rfc1459-strict`.
+pub const IRC_CM_STRICT = 2
+
+// The mapping that a CASEMAPPING token names, or -1 for a name not known.
+//
+// ```novo
+// use ircmap
+//
+// fn main() [io]
+//     println("${ircmap.irc_mapping_of("rfc1459")} ${ircmap.irc_mapping_of("utf8")}")   // 1 -1
+// ```
+pub @tier(embedded)
+@no_alloc
+fn irc_mapping_of(name: Str) -> Int []
+    if name == "ascii"
+        return IRC_CM_ASCII
+    if name == "rfc1459"
+        return IRC_CM_RFC1459
+    if name == "rfc1459-strict"
+        return IRC_CM_STRICT
+    -1
+
+// The small form of an octet under a mapping.
+//
+// ```novo
+// use ircmap
+//
+// fn main() [io]
+//     println("${ircmap.irc_fold(91, ircmap.IRC_CM_RFC1459)} ${ircmap.irc_fold(91, ircmap.IRC_CM_ASCII)}")   // 123 91
+// ```
+pub @tier(embedded)
+@no_alloc
+fn irc_fold(c: Int, mapping: Int) -> Int []
+    if c >= 'A' and c <= 'Z'
+        return c + 32
+    if mapping == IRC_CM_ASCII
+        return c
+    if c == '['
+        return '{'
+    if c == ']'
+        return '}'
+    if c == 92
+        return '|'
+    if c == '~' and mapping == IRC_CM_RFC1459
+        return '^'
+    c
+
+// Fold every octet of `t` to its small form, in place.
+//
+// ```novo
+// use ircmap
+// use ircview
+// use ircwire
+//
+// fn main() [io]
+//     var t: ircwire.IrcText = Vec.new()
+//     let _ = t.push(78 as u8)
+//     let _ = t.push(91 as u8)
+//     ircmap.irc_lower(var t, ircmap.IRC_CM_RFC1459)
+//     println(ircview.irc_text_str(var t))   // n{
+// ```
+pub @tier(embedded)
+@no_alloc
+fn irc_lower(var t: IrcText, mapping: Int) []
+    for k in 0..t.len()
+        t[k] = irc_fold(t[k] as Int, mapping) as u8
+
+// Whether two names are the same under a mapping.
+//
+// ```novo
+// use ircmap
+// use ircwire
+//
+// fn main() [io]
+//     var a: ircwire.IrcText = Vec.new()
+//     var b: ircwire.IrcText = Vec.new()
+//     let _ = a.push(91 as u8)
+//     let _ = b.push(123 as u8)
+//     println("${ircmap.irc_names_equal(var a, var b, ircmap.IRC_CM_RFC1459)}")   // true
+// ```
+pub @tier(embedded)
+@no_alloc
+fn irc_names_equal(var a: IrcText, var b: IrcText, mapping: Int) -> Bool []
+    if a.len() != b.len()
+        return false
+    for k in 0..a.len()
+        if irc_fold(a[k] as Int, mapping) != irc_fold(b[k] as Int, mapping)
+            return false
+    true
+
+// Whether a name is the string `lit` under a mapping.
+//
+// ```novo
+// use ircmap
+// use ircwire
+//
+// fn main() [io]
+//     var a: ircwire.IrcText = Vec.new()
+//     let _ = a.push(78 as u8)
+//     println("${ircmap.irc_name_is(var a, "n", ircmap.IRC_CM_ASCII)}")   // true
+// ```
+pub @tier(embedded)
+@no_alloc
+fn irc_name_is(var a: IrcText, lit: Str, mapping: Int) -> Bool []
+    if a.len() != str.len(lit)
+        return false
+    for k in 0..a.len()
+        if irc_fold(a[k] as Int, mapping) != irc_fold(str.byte_at_or(lit, k, 0), mapping)
+            return false
+    true
+
+// Whether a name is a nickname by RFC 2812 section 2.3.1: a letter or one of
+// `[ ] \ ` _ ^ { | }` first, then letters, digits, those and `-`, and no
+// more than `maxlen` octets.  Servers accept more than the RFC does; this
+// is the strict reading.
+//
+// ```novo
+// use ircmap
+// use ircwire
+//
+// fn main() [io]
+//     var a: ircwire.IrcText = Vec.new()
+//     let _ = a.push(98 as u8)
+//     println("${ircmap.irc_valid_nick(var a, 9)}")   // true
+// ```
+pub @tier(embedded)
+@no_alloc
+fn irc_valid_nick(var a: IrcText, maxlen: Int) -> Bool []
+    if a.len() == 0 or a.len() > maxlen
+        return false
+    for k in 0..a.len()
+        let c = a[k] as Int
+        let letter = (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z')
+        let special = c == '[' or c == ']' or c == 92 or c == '`' or c == '_' or c == '^' or c == '{'
+            or c == '|' or c == '}'
+        let numeral = c >= '0' and c <= '9'
+        if k == 0 and not (letter or special)
+            return false
+        if not (letter or special or numeral or c == '-')
+            return false
+    true
+
+// Whether `text` matches the mask `pattern`, where `*` matches any run of
+// octets, `?` matches one, and every other octet matches itself under the
+// mapping.  This is the match of a ban mask such as `*!*@example.com`; the
+// cases of the ircdocs `mask-match.yaml` are among the tests.
+//
+// ```novo
+// use ircmap
+// use ircwire
+//
+// fn main() [io]
+//     var t: ircwire.IrcText = Vec.new()
+//     for b in [97, 64, 98]
+//         let _ = t.push(b as u8)
+//     println("${ircmap.irc_mask_match("*@b", var t, ircmap.IRC_CM_ASCII)}")   // true
+// ```
+pub @tier(embedded)
+@no_alloc
+fn irc_mask_match(pattern: Str, var text: IrcText, mapping: Int) -> Bool []
+    let np = str.len(pattern)
+    let nt = text.len()
+    var p = 0
+    var t = 0
+    var star = -1
+    var mark = 0
+    for _s in 0..(np + 1) * (nt + 1) + 1
+        if t >= nt
+            break
+        let pc = str.byte_at_or(pattern, p, -1)
+        if p < np and pc == '*'
+            star = p
+            mark = t
+            p = p + 1
+        elif p < np and (pc == '?' or irc_fold(pc, mapping) == irc_fold(text[t] as Int, mapping))
+            p = p + 1
+            t = t + 1
+        elif star >= 0
+            p = star + 1
+            mark = mark + 1
+            t = mark
+        else
+            return false
+    for _k in 0..np + 1
+        if p < np and str.byte_at_or(pattern, p, 0) == '*'
+            p = p + 1
+    t >= nt and p >= np

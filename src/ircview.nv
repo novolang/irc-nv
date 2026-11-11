@@ -1,0 +1,194 @@
+// ircview.nv — the same lines as `Str`, for a program that has a heap.
+//
+// `@tier(app)` throughout: a `Str` is allocated, so none of this is in the
+// device build.  A host program that reads a log, a test that wants a line
+// as text, or a bridge on a computer uses these where a firmware program
+// uses the buffers of `ircwire`.  Every function here is written over the
+// functions of `ircwire` and decides nothing of its own.
+
+use std.bytes
+use std.str
+use ircwire
+
+// The text in `t` as a string.
+//
+// ```novo
+// use ircview
+// use ircwire
+//
+// fn main() [io]
+//     var t: ircwire.IrcText = Vec.new()
+//     let _ = t.push(104 as u8)
+//     let _ = t.push(105 as u8)
+//     println(ircview.irc_text_str(var t))   // hi
+// ```
+pub @tier(app)
+fn irc_text_str(var t: IrcText) -> Str
+    var xs: [Int] = []
+    for k in 0..t.len()
+        list.push(xs, t[k] as Int)
+    bytes.byte_list_to_str(xs)
+
+// Put the line `line`, without its CRLF, in `m` and parse it.  Answers what
+// `irc_parse` answers; a line over the buffer is `IRC_ERR_LONG`.
+//
+// ```novo
+// use ircview
+// use ircwire
+//
+// fn main() [io]
+//     var m = ircwire.irc_msg_new()
+//     println("${ircview.irc_load(var m, "PING :x")}")   // 0
+// ```
+pub @tier(app)
+fn irc_load(var m: IrcMsg, line: Str) -> Int
+    m.buf.clear()
+    m.fresh = false
+    if str.len(line) > IRC_LINE_CAP
+        return IRC_ERR_LONG
+    for k in 0..str.len(line)
+        let _ = m.buf.push(str.byte_at_or(line, k, 0) as u8)
+    ircwire.irc_parse(var m)
+
+// The command.
+//
+// ```novo
+// use ircview
+// use ircwire
+//
+// fn main() [io]
+//     var m = ircwire.irc_msg_new()
+//     let _ = ircview.irc_load(var m, ":a PRIVMSG b :c")
+//     println(ircview.irc_cmd_str(var m))   // PRIVMSG
+// ```
+pub @tier(app)
+fn irc_cmd_str(var m: IrcMsg) -> Str
+    var t: IrcText = Vec.new()
+    let _ = ircwire.irc_cmd_into(var m, var t)
+    irc_text_str(var t)
+
+// Parameter `i`, or "" when there is none.
+//
+// ```novo
+// use ircview
+// use ircwire
+//
+// fn main() [io]
+//     var m = ircwire.irc_msg_new()
+//     let _ = ircview.irc_load(var m, ":a PRIVMSG b :c d")
+//     println(ircview.irc_param_str(var m, 1))   // c d
+// ```
+pub @tier(app)
+fn irc_param_str(var m: IrcMsg, i: Int) -> Str
+    var t: IrcText = Vec.new()
+    let _ = ircwire.irc_param_into(var m, i, var t)
+    irc_text_str(var t)
+
+// The prefix without its colon, or "".
+//
+// ```novo
+// use ircview
+// use ircwire
+//
+// fn main() [io]
+//     var m = ircwire.irc_msg_new()
+//     let _ = ircview.irc_load(var m, ":a!b@c PING")
+//     println(ircview.irc_prefix_str(var m))   // a!b@c
+// ```
+pub @tier(app)
+fn irc_prefix_str(var m: IrcMsg) -> Str
+    var t: IrcText = Vec.new()
+    let _ = ircwire.irc_prefix_into(var m, var t)
+    irc_text_str(var t)
+
+// The nick of the prefix, or "".
+//
+// ```novo
+// use ircview
+// use ircwire
+//
+// fn main() [io]
+//     var m = ircwire.irc_msg_new()
+//     let _ = ircview.irc_load(var m, ":a!b@c PING")
+//     println(ircview.irc_nick_str(var m))   // a
+// ```
+pub @tier(app)
+fn irc_nick_str(var m: IrcMsg) -> Str
+    var t: IrcText = Vec.new()
+    let _ = ircwire.irc_nick_into(var m, var t)
+    irc_text_str(var t)
+
+// The user of the prefix, or "".
+//
+// ```novo
+// use ircview
+// use ircwire
+//
+// fn main() [io]
+//     var m = ircwire.irc_msg_new()
+//     let _ = ircview.irc_load(var m, ":a!b@c PING")
+//     println(ircview.irc_user_str(var m))   // b
+// ```
+pub @tier(app)
+fn irc_user_str(var m: IrcMsg) -> Str
+    var t: IrcText = Vec.new()
+    let _ = ircwire.irc_user_into(var m, var t)
+    irc_text_str(var t)
+
+// The host of the prefix, or "".
+//
+// ```novo
+// use ircview
+// use ircwire
+//
+// fn main() [io]
+//     var m = ircwire.irc_msg_new()
+//     let _ = ircview.irc_load(var m, ":a!b@c PING")
+//     println(ircview.irc_host_str(var m))   // c
+// ```
+pub @tier(app)
+fn irc_host_str(var m: IrcMsg) -> Str
+    var t: IrcText = Vec.new()
+    let _ = ircwire.irc_host_into(var m, var t)
+    irc_text_str(var t)
+
+// The unescaped value of the tag `key`, or None when the line has no such
+// tag.  A tag sent without a value has the value "".
+//
+// ```novo
+// use ircview
+// use ircwire
+//
+// fn main() [io]
+//     var m = ircwire.irc_msg_new()
+//     let _ = ircview.irc_load(var m, "@a=b\\sc PING")
+//     println(ircview.irc_tag_str(var m, "a") ?? "-")   // b c
+// ```
+pub @tier(app)
+fn irc_tag_str(var m: IrcMsg, key: Str) -> ?Str
+    var t: IrcText = Vec.new()
+    if ircwire.irc_tag_find(var m, key, var t) < 0
+        return None
+    Some(irc_text_str(var t))
+
+// The octets queued in `t`, taken off it, as a string.
+//
+// ```novo
+// use ircview
+// use ircwire
+//
+// fn main() [io]
+//     var t = ircwire.irc_tx_new()
+//     ircwire.irc_tx_begin(var t)
+//     ircwire.irc_tx_cmd(var t, "QUIT")
+//     let _ = ircwire.irc_tx_end(var t)
+//     println(ircview.irc_tx_str(var t))   // QUIT
+// ```
+pub @tier(app)
+fn irc_tx_str(var t: IrcTx) -> Str
+    var xs: [Int] = []
+    for _k in 0..IRC_OUT_CAP
+        let b = ircwire.irc_tx_next(var t)
+        if b >= 0
+            list.push(xs, b)
+    bytes.byte_list_to_str(xs)

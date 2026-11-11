@@ -1,0 +1,183 @@
+// ircsasl.nv — SASL as IRCv3 carries it: the bytes of a mechanism in
+// AUTHENTICATE lines.
+//
+// A client that has the `sasl` capability starts with `AUTHENTICATE PLAIN`,
+// and the server answers `AUTHENTICATE +`, an invitation to send the first
+// message.  A message goes as base64, in lines of at most 400 characters; a
+// message whose base64 is a whole number of such lines (an empty message
+// included) ends with a line `AUTHENTICATE +`.  The server's reply to the
+// whole exchange is a numeric: 903 for success and 904 to 907 for a failure.
+//
+// This module is the carrier.  PLAIN (RFC 4616) is a single message,
+// `authzid NUL authcid NUL passwd`, and `irc_sasl_plain` writes it.  A
+// mechanism with a conversation, SCRAM above all, is the caller's: `scram-nv`
+// computes each message and `irc_tx_authenticate` puts each one on the wire.
+// Nothing here checks a password or keeps one.
+
+use std.str
+use ircwire
+
+// The longest AUTHENTICATE payload in one line: 400 characters.
+pub const IRC_AUTH_CHUNK = 400
+
+// The base64 character of a six-bit value.
+@tier(embedded)
+@no_alloc
+fn b64_char(v: Int) -> Int []
+    if v < 26
+        return 'A' + v
+    if v < 52
+        return 'a' + v - 26
+    if v < 62
+        return '0' + v - 52
+    if v == 62
+        return '+'
+    '/'
+
+// Append the octets of `s` to `out`.  False when they do not fit.
+@tier(embedded)
+@no_alloc
+fn push_str(var out: IrcText, s: Str) -> Bool []
+    if out.len() + str.len(s) > IRC_TEXT_MAX
+        return false
+    for k in 0..str.len(s)
+        let _ = out.push(str.byte_at_or(s, k, 0) as u8)
+    true
+
+// Whether `s` holds a NUL.
+@tier(embedded)
+@no_alloc
+fn has_nul(s: Str) -> Bool []
+    for k in 0..str.len(s)
+        if str.byte_at_or(s, k, 0) == 0
+            return true
+    false
+
+// Write the PLAIN message `authzid NUL authcid NUL passwd` into `out`, which
+// is cleared first.  An `authzid` of "" asks for the identity of `authcid`.
+// False when it does not fit, or when `authcid` is empty, or when any of the
+// three holds a NUL (RFC 4616 section 2).
+//
+// ```novo
+// use ircsasl
+// use ircwire
+//
+// fn main() [io]
+//     var out: ircwire.IrcText = Vec.new()
+//     println("${ircsasl.irc_sasl_plain("", "jilles", "sesame", var out)} ${out.len()}")   // true 14
+// ```
+pub @tier(embedded)
+@no_alloc
+fn irc_sasl_plain(authzid: Str, authcid: Str, passwd: Str, var out: IrcText) -> Bool []
+    out.clear()
+    if str.len(authcid) == 0
+        return false
+    if has_nul(authzid) or has_nul(authcid) or has_nul(passwd)
+        return false
+    if not push_str(var out, authzid)
+        out.clear()
+        return false
+    let _ = out.push(0 as u8)
+    if not push_str(var out, authcid)
+        out.clear()
+        return false
+    if out.len() >= IRC_TEXT_MAX
+        out.clear()
+        return false
+    let _ = out.push(0 as u8)
+    if not push_str(var out, passwd)
+        out.clear()
+        return false
+    true
+
+// Write the base64 of `src` (RFC 4648, with padding) into `out`, which is
+// cleared first.  False when it does not fit in 512 characters, that is when
+// `src` is over 384 octets.
+//
+// ```novo
+// use ircsasl
+// use ircview
+// use ircwire
+//
+// fn main() [io]
+//     var src: ircwire.IrcText = Vec.new()
+//     for b in [102, 111, 111]
+//         let _ = src.push(b as u8)
+//     var out: ircwire.IrcText = Vec.new()
+//     let _ = ircsasl.irc_base64(var src, var out)
+//     println(ircview.irc_text_str(var out))   // Zm9v
+// ```
+pub @tier(embedded)
+@no_alloc
+fn irc_base64(var src: IrcText, var out: IrcText) -> Bool []
+    out.clear()
+    let n = src.len()
+    if (n + 2) / 3 * 4 > IRC_TEXT_MAX
+        return false
+    var i = 0
+    for _g in 0..(n + 2) / 3
+        let b0 = src[i] as Int
+        var b1 = 0
+        var b2 = 0
+        if i + 1 < n
+            b1 = src[i + 1] as Int
+        if i + 2 < n
+            b2 = src[i + 2] as Int
+        let _ = out.push(b64_char(b0 >> 2) as u8)
+        let _ = out.push(b64_char(((b0 & 3) << 4) | (b1 >> 4)) as u8)
+        if i + 1 < n
+            let _ = out.push(b64_char(((b1 & 15) << 2) | (b2 >> 6)) as u8)
+        else
+            let _ = out.push('=' as u8)
+        if i + 2 < n
+            let _ = out.push(b64_char(b2 & 63) as u8)
+        else
+            let _ = out.push('=' as u8)
+        i = i + 3
+    true
+
+// Queue the AUTHENTICATE lines that carry one message of a mechanism: its
+// base64 in lines of 400 characters, and a line `AUTHENTICATE +` after it if
+// the last line was full or the message is empty.  Answers `IRC_OK`, or the
+// fault that stopped it; the lines queued before a fault are taken back.
+//
+// ```novo
+// use ircsasl
+// use ircview
+// use ircwire
+//
+// fn main() [io]
+//     var t = ircwire.irc_tx_new()
+//     var data: ircwire.IrcText = Vec.new()
+//     println("${ircsasl.irc_tx_authenticate(var t, var data)} ${ircview.irc_tx_str(var t)}")   // 0 AUTHENTICATE +
+// ```
+pub @tier(embedded)
+@no_alloc
+fn irc_tx_authenticate(var t: IrcTx, var data: IrcText) -> Int []
+    var b64: IrcText = Vec.new()
+    if not irc_base64(var data, var b64)
+        return IRC_ERR_LONG
+    let first = t.q.len()
+    let n = b64.len()
+    let full = n / IRC_AUTH_CHUNK
+    for l in 0..full + 1
+        let at = l * IRC_AUTH_CHUNK
+        var e = at + IRC_AUTH_CHUNK
+        if e > n
+            e = n
+        ircwire.irc_tx_begin(var t)
+        ircwire.irc_tx_cmd(var t, "AUTHENTICATE")
+        if e == at
+            ircwire.irc_tx_param(var t, "+")
+        else
+            var piece: IrcText = Vec.new()
+            for k in at..e
+                let _ = piece.push(b64[k])
+            ircwire.irc_tx_param_bytes(var t, var piece)
+        let r = ircwire.irc_tx_end(var t)
+        if r != IRC_OK
+            let extra = t.q.len() - first
+            for _k in 0..extra
+                let _ = t.q.pop()
+            return r
+    IRC_OK

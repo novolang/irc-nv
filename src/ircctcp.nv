@@ -1,0 +1,338 @@
+// ircctcp.nv — the Client-To-Client Protocol inside a PRIVMSG or a NOTICE.
+//
+// CTCP puts a command in the text of a message between two octets of value
+// 1: `\x01ACTION waves\x01`.  A request goes in a PRIVMSG and its reply in a
+// NOTICE.  The text after the command is the argument, and the two kinds of
+// quoting of the CTCP specification (the "Client-to-Client Protocol" draft
+// by Klaus Zeuge, Carlo Wood and Troy Rollo) keep the octets that IRC or
+// CTCP itself uses out of the argument:
+//
+//   low level   the octet 16 is the quote.  NUL is 16 `0`, LF is 16 `n`,
+//               CR is 16 `r` and 16 is 16 16.  Done on the whole text.
+//   CTCP level  a backslash is the quote.  The octet 1 is `\a` and a
+//               backslash is `\\`.  Done on the command and the argument.
+//
+// A sender quotes at the CTCP level and then at the low level, and a
+// receiver undoes them in the other order.  A quote before any other octet
+// is dropped and the octet is kept.  Four commands are defined here as
+// names: ACTION, VERSION, PING and TIME.  Nothing is allocated.
+
+use std.str
+use ircwire
+
+// The octet that begins and ends a CTCP message: 1.
+pub const CTCP_DELIM = 1
+// `ctcp_kind`: not a command this module names.
+pub const CTCP_OTHER = 0
+// `ctcp_kind`: ACTION, the text of `/me`.
+pub const CTCP_ACTION = 1
+// `ctcp_kind`: VERSION, a request for the name and version of the client.
+pub const CTCP_VERSION = 2
+// `ctcp_kind`: PING, whose reply repeats the argument.
+pub const CTCP_PING = 3
+// `ctcp_kind`: TIME, a request for the local time of the client.
+pub const CTCP_TIME = 4
+
+// Append `c` with the low-level quoting.
+@tier(embedded)
+@no_alloc
+fn put_low(var out: IrcText, c: Int) -> Bool []
+    var first = c
+    var second = -1
+    if c == 0
+        first = 16
+        second = '0'
+    elif c == 10
+        first = 16
+        second = 'n'
+    elif c == 13
+        first = 16
+        second = 'r'
+    elif c == 16
+        first = 16
+        second = 16
+    var need = 1
+    if second >= 0
+        need = 2
+    if out.len() + need > IRC_TEXT_MAX
+        return false
+    let _ = out.push(first as u8)
+    if second >= 0
+        let _ = out.push(second as u8)
+    true
+
+// Append `c` with the CTCP-level quoting, then the low-level quoting.
+@tier(embedded)
+@no_alloc
+fn put_both(var out: IrcText, c: Int) -> Bool []
+    if c == 1
+        return put_low(var out, 92) and put_low(var out, 'a')
+    if c == 92
+        return put_low(var out, 92) and put_low(var out, 92)
+    put_low(var out, c)
+
+// Write a CTCP message into `out`, which is cleared first: octet 1, the
+// command, a space and the argument when there is one, octet 1, all quoted.
+// False when it does not fit in 512 octets, or the command is empty or has
+// a space.
+//
+// ```novo
+// use ircctcp
+// use ircview
+// use ircwire
+//
+// fn main() [io]
+//     var arg: ircwire.IrcText = Vec.new()
+//     let _ = arg.push(104 as u8)
+//     var out: ircwire.IrcText = Vec.new()
+//     println("${ircctcp.ctcp_encode("ACTION", var arg, var out)} ${out.len()}")   // true 10
+// ```
+pub @tier(embedded)
+@no_alloc
+fn ctcp_encode(cmd: Str, var arg: IrcText, var out: IrcText) -> Bool []
+    out.clear()
+    let n = str.len(cmd)
+    if n == 0
+        return false
+    let _ = out.push(1 as u8)
+    for k in 0..n
+        let c = str.byte_at_or(cmd, k, 0)
+        if c == 32
+            out.clear()
+            return false
+        if not put_both(var out, c)
+            out.clear()
+            return false
+    if arg.len() > 0
+        if not put_low(var out, 32)
+            out.clear()
+            return false
+        for k in 0..arg.len()
+            if not put_both(var out, arg[k] as Int)
+                out.clear()
+                return false
+    if out.len() >= IRC_TEXT_MAX
+        out.clear()
+        return false
+    let _ = out.push(1 as u8)
+    true
+
+// The same, with the argument as a string.
+//
+// ```novo
+// use ircctcp
+// use ircwire
+//
+// fn main() [io]
+//     var out: ircwire.IrcText = Vec.new()
+//     println("${ircctcp.ctcp_encode_str("PING", "123", var out)} ${out.len()}")   // true 7
+// ```
+pub @tier(embedded)
+@no_alloc
+fn ctcp_encode_str(cmd: Str, arg: Str, var out: IrcText) -> Bool []
+    var a: IrcText = Vec.new()
+    for k in 0..str.len(arg)
+        if a.len() >= IRC_TEXT_MAX
+            out.clear()
+            return false
+        let _ = a.push(str.byte_at_or(arg, k, 0) as u8)
+    ctcp_encode(cmd, var a, var out)
+
+// Whether the text of a message is a CTCP message: it begins with the octet 1.
+//
+// ```novo
+// use ircctcp
+// use ircwire
+//
+// fn main() [io]
+//     var out: ircwire.IrcText = Vec.new()
+//     let _ = ircctcp.ctcp_encode_str("VERSION", "", var out)
+//     println("${ircctcp.ctcp_is(var out)}")   // true
+// ```
+pub @tier(embedded)
+@no_alloc
+fn ctcp_is(var t: IrcText) -> Bool []
+    t.len() >= 1 and (t[0] as Int) == 1
+
+// Read a CTCP message: put its command in `cmd` and its argument in `arg`,
+// both unquoted and both cleared first.  The closing octet 1 is optional.
+// False when `t` is not CTCP, has no command, or the unquoted text does not
+// fit.
+//
+// ```novo
+// use ircctcp
+// use ircwire
+//
+// fn main() [io]
+//     var out: ircwire.IrcText = Vec.new()
+//     let _ = ircctcp.ctcp_encode_str("ACTION", "waves", var out)
+//     var cmd: ircwire.IrcText = Vec.new()
+//     var arg: ircwire.IrcText = Vec.new()
+//     println("${ircctcp.ctcp_decode(var out, var cmd, var arg)} ${cmd.len()} ${arg.len()}")   // true 6 5
+// ```
+pub @tier(embedded)
+@no_alloc
+fn ctcp_decode(var t: IrcText, var cmd: IrcText, var arg: IrcText) -> Bool []
+    cmd.clear()
+    arg.clear()
+    if not ctcp_is(var t)
+        return false
+    var end = t.len()
+    if end >= 2 and (t[end - 1] as Int) == 1
+        end = end - 1
+    var low: IrcText = Vec.new()
+    var i = 1
+    for _s in 0..IRC_TEXT_MAX
+        if i >= end
+            break
+        var c = t[i] as Int
+        if c == 16 and i + 1 < end
+            i = i + 1
+            let d = t[i] as Int
+            c = d
+            if d == '0'
+                c = 0
+            elif d == 'n'
+                c = 10
+            elif d == 'r'
+                c = 13
+        elif c == 16
+            c = -1
+        if c >= 0
+            let _ = low.push(c as u8)
+        i = i + 1
+    var in_arg = false
+    var j = 0
+    for _s in 0..IRC_TEXT_MAX
+        if j >= low.len()
+            break
+        var c = low[j] as Int
+        if c == 92 and j + 1 < low.len()
+            j = j + 1
+            let d = low[j] as Int
+            c = d
+            if d == 'a'
+                c = 1
+        elif c == 92
+            c = -1
+        if c >= 0
+            if not in_arg and c == 32
+                in_arg = true
+            elif in_arg
+                let _ = arg.push(c as u8)
+            else
+                let _ = cmd.push(c as u8)
+        j = j + 1
+    if cmd.len() == 0
+        arg.clear()
+        return false
+    true
+
+// Which command a decoded command is: `CTCP_ACTION`, `CTCP_VERSION`,
+// `CTCP_PING`, `CTCP_TIME` or `CTCP_OTHER`.  Compared in capitals only; a
+// lower-case `action` is `CTCP_OTHER`.
+//
+// ```novo
+// use ircctcp
+// use ircwire
+//
+// fn main() [io]
+//     var c: ircwire.IrcText = Vec.new()
+//     for b in [84, 73, 77, 69]
+//         let _ = c.push(b as u8)
+//     println("${ircctcp.ctcp_kind(var c)}")   // 4
+// ```
+pub @tier(embedded)
+@no_alloc
+fn ctcp_kind(var cmd: IrcText) -> Int []
+    if cmd_is(var cmd, "ACTION")
+        return CTCP_ACTION
+    if cmd_is(var cmd, "VERSION")
+        return CTCP_VERSION
+    if cmd_is(var cmd, "PING")
+        return CTCP_PING
+    if cmd_is(var cmd, "TIME")
+        return CTCP_TIME
+    CTCP_OTHER
+
+@tier(embedded)
+@no_alloc
+fn cmd_is(var cmd: IrcText, lit: Str) -> Bool []
+    if cmd.len() != str.len(lit)
+        return false
+    for k in 0..cmd.len()
+        if (cmd[k] as Int) != str.byte_at_or(lit, k, 0)
+            return false
+    true
+
+// The text of an ACTION for `/me text`.
+//
+// ```novo
+// use ircctcp
+// use ircwire
+//
+// fn main() [io]
+//     var out: ircwire.IrcText = Vec.new()
+//     println("${ircctcp.ctcp_action("waves", var out)} ${out.len()}")   // true 14
+// ```
+pub @tier(embedded)
+@no_alloc
+fn ctcp_action(text: Str, var out: IrcText) -> Bool []
+    ctcp_encode_str("ACTION", text, var out)
+
+// The reply to a VERSION request: `VERSION name:version:environment`.
+//
+// ```novo
+// use ircctcp
+// use ircwire
+//
+// fn main() [io]
+//     var out: ircwire.IrcText = Vec.new()
+//     println("${ircctcp.ctcp_version_reply("novo", "0.1", "arm", var out)} ${out.len()}")   // true 22
+// ```
+pub @tier(embedded)
+@no_alloc
+fn ctcp_version_reply(name: Str, version: Str, env: Str, var out: IrcText) -> Bool []
+    var a: IrcText = Vec.new()
+    for k in 0..str.len(name)
+        let _ = a.push(str.byte_at_or(name, k, 0) as u8)
+    let _ = a.push(':' as u8)
+    for k in 0..str.len(version)
+        let _ = a.push(str.byte_at_or(version, k, 0) as u8)
+    let _ = a.push(':' as u8)
+    for k in 0..str.len(env)
+        let _ = a.push(str.byte_at_or(env, k, 0) as u8)
+    ctcp_encode("VERSION", var a, var out)
+
+// The reply to a PING request: the argument of the request, unchanged.
+//
+// ```novo
+// use ircctcp
+// use ircwire
+//
+// fn main() [io]
+//     var arg: ircwire.IrcText = Vec.new()
+//     let _ = arg.push(49 as u8)
+//     var out: ircwire.IrcText = Vec.new()
+//     println("${ircctcp.ctcp_ping_reply(var arg, var out)} ${out.len()}")   // true 8
+// ```
+pub @tier(embedded)
+@no_alloc
+fn ctcp_ping_reply(var arg: IrcText, var out: IrcText) -> Bool []
+    ctcp_encode("PING", var arg, var out)
+
+// The reply to a TIME request, `time` being the local time as the caller
+// writes it (RFC 2822 is usual).
+//
+// ```novo
+// use ircctcp
+// use ircwire
+//
+// fn main() [io]
+//     var out: ircwire.IrcText = Vec.new()
+//     println("${ircctcp.ctcp_time_reply("noon", var out)} ${out.len()}")   // true 11
+// ```
+pub @tier(embedded)
+@no_alloc
+fn ctcp_time_reply(time: Str, var out: IrcText) -> Bool []
+    ctcp_encode_str("TIME", time, var out)

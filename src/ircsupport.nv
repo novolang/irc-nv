@@ -1,0 +1,407 @@
+// ircsupport.nv — what a server says about itself in RPL_ISUPPORT (005).
+//
+// After registration a server sends one or more lines
+//
+//   :irc.example.com 005 nick PREFIX=(ov)@+ CHANTYPES=#& NICKLEN=30 :are supported by this server
+//
+// Each parameter between the nick and the trailing text is a token: a name,
+// or a name and a value after an `=`, or a name after a `-`, which takes the
+// feature back to its default.  A value may hold the octets that a token
+// could not, written `\xHH`.  This module reads the tokens a client needs
+// to read the rest of the traffic:
+//
+//   PREFIX        the status modes of a channel member and the characters that
+//                 show them, `(ov)@+`
+//   CHANTYPES     the characters a channel name begins with
+//   CHANMODES     the channel modes in four groups, `beI,k,l,imnpst`
+//   NICKLEN       the longest nickname
+//   NETWORK       the name of the network
+//   CASEMAPPING   how names are compared, see `ircmap`
+//
+// The other tokens are read and dropped.  The defaults are those a client
+// may assume before 005 arrives: PREFIX `(ov)@+`, CHANTYPES `#&`, CHANMODES
+// `beI,k,l,imnpst`, NICKLEN 9 (RFC 2812 section 1.2.1) and rfc1459 casemapping.
+
+use std.str
+use ircmap
+use ircwire
+
+// A buffer for one value of a token: 64 octets.
+pub alias IrcSmall = Vec[u8; 64]
+
+// The mode is not known to the server's CHANMODES or PREFIX.
+pub const IRC_MK_NONE = -1
+// A channel mode of type A: a list, and it always has an argument.
+pub const IRC_MK_A = 0
+// A channel mode of type B: a setting that always has an argument.
+pub const IRC_MK_B = 1
+// A channel mode of type C: a setting that has an argument only when it is set.
+pub const IRC_MK_C = 2
+// A channel mode of type D: a flag, never with an argument.
+pub const IRC_MK_D = 3
+// A status mode of a member (PREFIX), which always has an argument.
+pub const IRC_MK_PREFIX = 4
+
+// What a server announced.
+//
+// The fields are readable and are not for writing; the functions of this
+// module are the only writers.
+pub @value
+struct IrcSupport
+    // The status modes, such as `ov`.
+    prefix_modes: IrcSmall
+    // Their characters in the same order, such as `@+`.
+    prefix_chars: IrcSmall
+    // The characters a channel name may begin with.
+    chantypes: IrcSmall
+    // The four groups of channel modes.
+    mode_a: IrcSmall
+    mode_b: IrcSmall
+    mode_c: IrcSmall
+    mode_d: IrcSmall
+    // The longest nickname.
+    nicklen: Int
+    // The name of the network, or empty.
+    network: IrcSmall
+    // The casemapping, an `IRC_CM_` value.
+    casemapping: Int
+
+// Put the text `lit` in `out`.
+@tier(embedded)
+@no_alloc
+fn set_lit(var out: IrcSmall, lit: Str) []
+    out.clear()
+    for k in 0..str.len(lit)
+        let _ = out.push(str.byte_at_or(lit, k, 0) as u8)
+
+// What a client may assume before any 005 line: the defaults above.
+//
+// ```novo
+// use ircsupport
+//
+// fn main() [io]
+//     let s = ircsupport.irc_support_new()
+//     println("${s.nicklen} ${s.prefix_modes.len()}")   // 9 2
+// ```
+pub @tier(embedded)
+@no_alloc
+fn irc_support_new() -> IrcSupport []
+    var s = IrcSupport { prefix_modes: Vec.new(), prefix_chars: Vec.new(), chantypes: Vec.new(),
+                         mode_a: Vec.new(), mode_b: Vec.new(), mode_c: Vec.new(), mode_d: Vec.new(),
+                         nicklen: 9, network: Vec.new(), casemapping: ircmap.IRC_CM_RFC1459 }
+    reset_prefix(var s)
+    reset_chantypes(var s)
+    reset_chanmodes(var s)
+    s
+
+@tier(embedded)
+@no_alloc
+fn reset_prefix(var s: IrcSupport) []
+    set_lit(var s.prefix_modes, "ov")
+    set_lit(var s.prefix_chars, "@+")
+
+@tier(embedded)
+@no_alloc
+fn reset_chantypes(var s: IrcSupport) []
+    set_lit(var s.chantypes, "#&")
+
+@tier(embedded)
+@no_alloc
+fn reset_chanmodes(var s: IrcSupport) []
+    set_lit(var s.mode_a, "beI")
+    set_lit(var s.mode_b, "k")
+    set_lit(var s.mode_c, "l")
+    set_lit(var s.mode_d, "imnpst")
+
+// The value of a hexadecimal digit, or -1.
+@tier(embedded)
+@no_alloc
+fn hex_value(c: Int) -> Int []
+    if c >= '0' and c <= '9'
+        return c - '0'
+    if c >= 'a' and c <= 'f'
+        return c - 'a' + 10
+    if c >= 'A' and c <= 'F'
+        return c - 'A' + 10
+    -1
+
+// Copy the octets from `a` to `b` of the line into `out`, turning `\xHH` into
+// the octet.  False when `out` is full.
+@tier(embedded)
+@no_alloc
+fn value_into(var m: IrcMsg, a: Int, b: Int, var out: IrcSmall) -> Bool []
+    out.clear()
+    var i = a
+    for _s in 0..b - a + 1
+        if i >= b
+            return true
+        var c = m.buf[i] as Int
+        if c == 92 and i + 3 < b and (m.buf[i + 1] as Int) == 'x'
+            let hi = hex_value(m.buf[i + 2] as Int)
+            let lo = hex_value(m.buf[i + 3] as Int)
+            if hi >= 0 and lo >= 0
+                c = hi * 16 + lo
+                i = i + 3
+        if out.len() >= 64
+            return false
+        let _ = out.push(c as u8)
+        i = i + 1
+    true
+
+// Read a decimal number from `a` to `b` of the line, or -1.
+@tier(embedded)
+@no_alloc
+fn number_in(var m: IrcMsg, a: Int, b: Int) -> Int []
+    if a >= b or b - a > 9
+        return -1
+    var v = 0
+    for k in a..b
+        let c = m.buf[k] as Int
+        if c < '0' or c > '9'
+            return -1
+        v = v * 10 + (c - '0')
+    v
+
+// Apply the PREFIX token `(modes)chars`, keeping what was there when the
+// value is not of that form.
+@tier(embedded)
+@no_alloc
+fn apply_prefix(var s: IrcSupport, var m: IrcMsg, a: Int, b: Int) []
+    if b - a < 2 or (m.buf[a] as Int) != '('
+        return
+    var close = -1
+    for k in a..b
+        if (m.buf[k] as Int) == ')'
+            close = k
+            break
+    if close < 0 or close - a - 1 != b - close - 1
+        return
+    var modes: IrcSmall = Vec.new()
+    var chars: IrcSmall = Vec.new()
+    if not value_into(var m, a + 1, close, var modes) or not value_into(var m, close + 1, b, var chars)
+        return
+    s.prefix_modes.clear()
+    s.prefix_chars.clear()
+    for k in 0..modes.len()
+        let _ = s.prefix_modes.push(modes[k])
+        let _ = s.prefix_chars.push(chars[k])
+
+// Apply the CHANMODES token: four groups separated by commas.  A token with
+// fewer groups leaves the last ones empty.
+@tier(embedded)
+@no_alloc
+fn apply_chanmodes(var s: IrcSupport, var m: IrcMsg, a: Int, b: Int) []
+    s.mode_a.clear()
+    s.mode_b.clear()
+    s.mode_c.clear()
+    s.mode_d.clear()
+    var group = 0
+    for k in a..b
+        let c = m.buf[k] as Int
+        if c == ','
+            group = group + 1
+        elif group == 0
+            let _ = s.mode_a.push(c as u8)
+        elif group == 1
+            let _ = s.mode_b.push(c as u8)
+        elif group == 2
+            let _ = s.mode_c.push(c as u8)
+        elif group == 3
+            let _ = s.mode_d.push(c as u8)
+
+// Apply one token, from `a` to `b` of the line.
+@tier(embedded)
+@no_alloc
+fn apply_token(var s: IrcSupport, var m: IrcMsg, a0: Int, b: Int) []
+    var a = a0
+    var negate = false
+    if a < b and (m.buf[a] as Int) == '-'
+        negate = true
+        a = a + 1
+    var eq = b
+    for k in a..b
+        if (m.buf[k] as Int) == '='
+            eq = k
+            break
+    let has_value = eq < b and not negate
+    if ircwire.irc_span_is(var m, a, eq, "PREFIX")
+        if has_value
+            apply_prefix(var s, var m, eq + 1, b)
+        else
+            reset_prefix(var s)
+    elif ircwire.irc_span_is(var m, a, eq, "CHANTYPES")
+        if has_value
+            if not value_into(var m, eq + 1, b, var s.chantypes)
+                reset_chantypes(var s)
+        else
+            reset_chantypes(var s)
+    elif ircwire.irc_span_is(var m, a, eq, "CHANMODES")
+        if has_value
+            apply_chanmodes(var s, var m, eq + 1, b)
+        else
+            reset_chanmodes(var s)
+    elif ircwire.irc_span_is(var m, a, eq, "NICKLEN")
+        let v = number_in(var m, eq + 1, b)
+        if has_value and v > 0
+            s.nicklen = v
+        else
+            s.nicklen = 9
+    elif ircwire.irc_span_is(var m, a, eq, "NETWORK")
+        if has_value
+            if not value_into(var m, eq + 1, b, var s.network)
+                s.network.clear()
+        else
+            s.network.clear()
+    elif ircwire.irc_span_is(var m, a, eq, "CASEMAPPING")
+        var name: IrcSmall = Vec.new()
+        var which = -1
+        if has_value and value_into(var m, eq + 1, b, var name)
+            if small_is(var name, "ascii")
+                which = ircmap.IRC_CM_ASCII
+            elif small_is(var name, "rfc1459")
+                which = ircmap.IRC_CM_RFC1459
+            elif small_is(var name, "rfc1459-strict")
+                which = ircmap.IRC_CM_STRICT
+        if which >= 0
+            s.casemapping = which
+        elif not has_value
+            s.casemapping = ircmap.IRC_CM_RFC1459
+
+// Whether a small buffer holds exactly `lit`.
+@tier(embedded)
+@no_alloc
+fn small_is(var t: IrcSmall, lit: Str) -> Bool []
+    if t.len() != str.len(lit)
+        return false
+    for k in 0..t.len()
+        if (t[k] as Int) != str.byte_at_or(lit, k, 0)
+            return false
+    true
+
+// Read an RPL_ISUPPORT line: take the tokens that are the parameters after
+// the first (the client's nick), leaving off the last when it is the
+// trailing text.  Answers the number of tokens read.
+//
+// ```novo
+// use ircsupport
+// use ircview
+// use ircwire
+//
+// fn main() [io]
+//     var m = ircwire.irc_msg_new()
+//     let _ = ircview.irc_load(var m, ":s 005 me NICKLEN=30 NETWORK=Net :are supported")
+//     var s = ircsupport.irc_support_new()
+//     println("${ircsupport.irc_support_read(var s, var m)} ${s.nicklen}")   // 2 30
+// ```
+pub @tier(embedded)
+@no_alloc
+fn irc_support_read(var s: IrcSupport, var m: IrcMsg) -> Int []
+    var last = m.nparams
+    if m.nparams > 1 and m.p0[m.nparams - 1] > 0 and (m.buf[m.p0[m.nparams - 1] - 1] as Int) == ':'
+        last = m.nparams - 1
+    var n = 0
+    for i in 1..last
+        apply_token(var s, var m, m.p0[i], m.p1[i])
+        n = n + 1
+    n
+
+// The group of channel mode `mode`: `IRC_MK_PREFIX` for a status mode of
+// PREFIX, `IRC_MK_A` to `IRC_MK_D` for the four groups of CHANMODES, or
+// `IRC_MK_NONE`.
+//
+// ```novo
+// use ircsupport
+//
+// fn main() [io]
+//     let s = ircsupport.irc_support_new()
+//     println("${ircsupport.irc_mode_kind(var s, 98)} ${ircsupport.irc_mode_kind(var s, 107)}")   // 0 1
+// ```
+pub @tier(embedded)
+@no_alloc
+fn irc_mode_kind(var s: IrcSupport, mode: Int) -> Int []
+    for k in 0..s.prefix_modes.len()
+        if (s.prefix_modes[k] as Int) == mode
+            return IRC_MK_PREFIX
+    for k in 0..s.mode_a.len()
+        if (s.mode_a[k] as Int) == mode
+            return IRC_MK_A
+    for k in 0..s.mode_b.len()
+        if (s.mode_b[k] as Int) == mode
+            return IRC_MK_B
+    for k in 0..s.mode_c.len()
+        if (s.mode_c[k] as Int) == mode
+            return IRC_MK_C
+    for k in 0..s.mode_d.len()
+        if (s.mode_d[k] as Int) == mode
+            return IRC_MK_D
+    IRC_MK_NONE
+
+// Whether a mode of this group takes an argument when it is set (`adding`)
+// or taken away.  Type A, type B and status modes always do; type C only
+// when set; type D never.
+//
+// ```novo
+// use ircsupport
+//
+// fn main() [io]
+//     println("${ircsupport.irc_mode_has_arg(ircsupport.IRC_MK_C, true)} ${ircsupport.irc_mode_has_arg(ircsupport.IRC_MK_C, false)}")   // true false
+// ```
+pub @tier(embedded)
+@no_alloc
+fn irc_mode_has_arg(kind: Int, adding: Bool) -> Bool []
+    if kind == IRC_MK_C
+        return adding
+    kind == IRC_MK_A or kind == IRC_MK_B or kind == IRC_MK_PREFIX
+
+// The character that shows status mode `mode` in a member list, such as `@`
+// for `o`, or -1.
+//
+// ```novo
+// use ircsupport
+//
+// fn main() [io]
+//     let s = ircsupport.irc_support_new()
+//     println("${ircsupport.irc_prefix_char(var s, 111)}")   // 64
+// ```
+pub @tier(embedded)
+@no_alloc
+fn irc_prefix_char(var s: IrcSupport, mode: Int) -> Int []
+    for k in 0..s.prefix_modes.len()
+        if (s.prefix_modes[k] as Int) == mode
+            return s.prefix_chars[k] as Int
+    -1
+
+// The status mode that the character `c` of a member list shows, such as `o`
+// for `@`, or -1.
+//
+// ```novo
+// use ircsupport
+//
+// fn main() [io]
+//     let s = ircsupport.irc_support_new()
+//     println("${ircsupport.irc_prefix_mode(var s, 64)}")   // 111
+// ```
+pub @tier(embedded)
+@no_alloc
+fn irc_prefix_mode(var s: IrcSupport, c: Int) -> Int []
+    for k in 0..s.prefix_chars.len()
+        if (s.prefix_chars[k] as Int) == c
+            return s.prefix_modes[k] as Int
+    -1
+
+// Whether the octet `c` can begin the name of a channel on this server.
+//
+// ```novo
+// use ircsupport
+//
+// fn main() [io]
+//     let s = ircsupport.irc_support_new()
+//     println("${ircsupport.irc_is_channel(var s, 35)} ${ircsupport.irc_is_channel(var s, 97)}")   // true false
+// ```
+pub @tier(embedded)
+@no_alloc
+fn irc_is_channel(var s: IrcSupport, c: Int) -> Bool []
+    for k in 0..s.chantypes.len()
+        if (s.chantypes[k] as Int) == c
+            return true
+    false

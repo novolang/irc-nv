@@ -1,0 +1,310 @@
+// tests/ircparse_tests.nv — the parser and the builder against the test
+// vectors of the ircdocs parser-tests repository.
+//
+// The vectors are copied from https://github.com/ircdocs/parser-tests at
+// commit 6b417e666de20ba677b14e0189213b3706009df6 (the head of `master` on
+// 2026-11-11), files `tests/msg-split.yaml`, `tests/msg-join.yaml` and
+// `tests/userhost-split.yaml`.  They are public domain (CC0), written in
+// 2015 by Daniel Oaks with cases from grawity, Mozilla and Sadie.  The
+// tests below are generated from those files, one for each vector, and
+// are not edited by hand: a vector is named by its position in its file.
+
+use std.str
+use std.test
+use ircview
+use ircwire
+
+// One vector of msg-split: the line, the source ("" and `has_src` false for
+// none), the verb, the parameters and the tags as key and value pairs.
+fn split(line: Str, has_src: Bool, src: Str, verb: Str, params: [Str], tags: [Str])
+    var m = ircwire.irc_msg_new()
+    test.assert_eq(ircview.irc_load(var m, line), 0)
+    test.assert_eq(ircwire.irc_has_prefix(var m), has_src)
+    test.assert_eq(ircview.irc_prefix_str(var m), src)
+    test.assert_eq(ircview.irc_cmd_str(var m), verb)
+    test.assert_eq(ircwire.irc_param_count(var m), list.len(params))
+    for i in 0..list.len(params)
+        test.assert_eq(ircview.irc_param_str(var m, i), params[i])
+    var k = 0
+    for _i in 0..list.len(tags) / 2
+        test.assert_eq(ircview.irc_tag_str(var m, tags[k]) ?? "<none>", tags[k + 1])
+        k = k + 2
+    var junk: ircwire.IrcText = Vec.new()
+    test.assert_eq(ircwire.irc_tag_find(var m, "no-such-tag", var junk), -1)
+
+// One vector of msg-join: the atoms, built into a line and compared with the
+// forms the file accepts.
+fn join(tags: [Str], has_src: Bool, src: Str, verb: Str, params: [Str], matches: [Str])
+    var t = ircwire.irc_tx_new()
+    ircwire.irc_tx_begin(var t)
+    var k = 0
+    for _i in 0..list.len(tags) / 2
+        ircwire.irc_tx_tag(var t, tags[k], tags[k + 1])
+        k = k + 2
+    if has_src
+        ircwire.irc_tx_prefix(var t, src)
+    ircwire.irc_tx_cmd(var t, verb)
+    let n = list.len(params)
+    for i in 0..n
+        let p = params[i]
+        let last = i == n - 1
+        let plain = str.len(p) > 0 and not str.contains(p, " ") and not str.starts_with(p, ":")
+        if last and not plain
+            ircwire.irc_tx_trailing(var t, p)
+        else
+            ircwire.irc_tx_param(var t, p)
+    test.assert_eq(ircwire.irc_tx_end(var t), 0)
+    let got = ircview.irc_tx_str(var t)
+    var ok = false
+    for m in matches
+        if got == m + "\r\n"
+            ok = true
+    test.assert(ok)
+
+// One vector of userhost-split.
+fn userhost(source: Str, nick: Str, user: Str, host: Str)
+    var m = ircwire.irc_msg_new()
+    test.assert_eq(ircview.irc_load(var m, ":" + source + " X"), 0)
+    test.assert_eq(ircview.irc_nick_str(var m), nick)
+    test.assert_eq(ircview.irc_user_str(var m), user)
+    test.assert_eq(ircview.irc_host_str(var m), host)
+
+@test
+fn split_00()
+    split("foo bar baz asdf", false, "", "foo", ["bar", "baz", "asdf"], [])
+
+@test
+fn split_01()
+    split(":coolguy foo bar baz asdf", true, "coolguy", "foo", ["bar", "baz", "asdf"], [])
+
+@test
+fn split_02()
+    split("foo bar baz :asdf quux", false, "", "foo", ["bar", "baz", "asdf quux"], [])
+
+@test
+fn split_03()
+    split("foo bar baz :", false, "", "foo", ["bar", "baz", ""], [])
+
+@test
+fn split_04()
+    split("foo bar baz ::asdf", false, "", "foo", ["bar", "baz", ":asdf"], [])
+
+@test
+fn split_05()
+    split(":coolguy foo bar baz :asdf quux", true, "coolguy", "foo", ["bar", "baz", "asdf quux"], [])
+
+@test
+fn split_06()
+    split(":coolguy foo bar baz :  asdf quux ", true, "coolguy", "foo", ["bar", "baz", "  asdf quux "], [])
+
+@test
+fn split_07()
+    split(":coolguy PRIVMSG bar :lol :) ", true, "coolguy", "PRIVMSG", ["bar", "lol :) "], [])
+
+@test
+fn split_08()
+    split(":coolguy foo bar baz :", true, "coolguy", "foo", ["bar", "baz", ""], [])
+
+@test
+fn split_09()
+    split(":coolguy foo bar baz :  ", true, "coolguy", "foo", ["bar", "baz", "  "], [])
+
+@test
+fn split_10()
+    split("@a=b;c=32;k;rt=ql7 foo", false, "", "foo", [], ["a", "b", "c", "32", "k", "", "rt", "ql7"])
+
+@test
+fn split_11()
+    split("@a=b\\\\and\\nk;c=72\\s45;d=gh\\:764 foo", false, "", "foo", [], ["a", "b\\and\nk", "c", "72 45", "d", "gh;764"])
+
+@test
+fn split_12()
+    split("@c;h=;a=b :quux ab cd", true, "quux", "ab", ["cd"], ["c", "", "h", "", "a", "b"])
+
+@test
+fn split_13()
+    split(":src JOIN #chan", true, "src", "JOIN", ["#chan"], [])
+
+@test
+fn split_14()
+    split(":src JOIN :#chan", true, "src", "JOIN", ["#chan"], [])
+
+@test
+fn split_15()
+    split(":src AWAY", true, "src", "AWAY", [], [])
+
+@test
+fn split_16()
+    split(":src AWAY ", true, "src", "AWAY", [], [])
+
+@test
+fn split_17()
+    split(":cool\tguy foo bar baz", true, "cool\tguy", "foo", ["bar", "baz"], [])
+
+@test
+fn split_18()
+    split(":coolguy!ag@net\x035w\x03ork.admin PRIVMSG foo :bar baz", true, "coolguy!ag@net\x035w\x03ork.admin", "PRIVMSG", ["foo", "bar baz"], [])
+
+@test
+fn split_19()
+    split(":coolguy!~ag@n\x02et\x0305w\x0fork.admin PRIVMSG foo :bar baz", true, "coolguy!~ag@n\x02et\x0305w\x0fork.admin", "PRIVMSG", ["foo", "bar baz"], [])
+
+@test
+fn split_20()
+    split("@tag1=value1;tag2;vendor1/tag3=value2;vendor2/tag4= :irc.example.com COMMAND param1 param2 :param3 param3", true, "irc.example.com", "COMMAND", ["param1", "param2", "param3 param3"], ["tag1", "value1", "tag2", "", "vendor1/tag3", "value2", "vendor2/tag4", ""])
+
+@test
+fn split_21()
+    split(":irc.example.com COMMAND param1 param2 :param3 param3", true, "irc.example.com", "COMMAND", ["param1", "param2", "param3 param3"], [])
+
+@test
+fn split_22()
+    split("@tag1=value1;tag2;vendor1/tag3=value2;vendor2/tag4 COMMAND param1 param2 :param3 param3", false, "", "COMMAND", ["param1", "param2", "param3 param3"], ["tag1", "value1", "tag2", "", "vendor1/tag3", "value2", "vendor2/tag4", ""])
+
+@test
+fn split_23()
+    split("COMMAND", false, "", "COMMAND", [], [])
+
+@test
+fn split_24()
+    split("@foo=\\\\\\\\\\:\\\\s\\s\\r\\n COMMAND", false, "", "COMMAND", [], ["foo", "\\\\;\\s \r\n"])
+
+@test
+fn split_25()
+    split(":gravel.mozilla.org 432  #momo :Erroneous Nickname: Illegal characters", true, "gravel.mozilla.org", "432", ["#momo", "Erroneous Nickname: Illegal characters"], [])
+
+@test
+fn split_26()
+    split(":gravel.mozilla.org MODE #tckk +n ", true, "gravel.mozilla.org", "MODE", ["#tckk", "+n"], [])
+
+@test
+fn split_27()
+    split(":services.esper.net MODE #foo-bar +o foobar  ", true, "services.esper.net", "MODE", ["#foo-bar", "+o", "foobar"], [])
+
+@test
+fn split_28()
+    split("@tag1=value\\\\ntest COMMAND", false, "", "COMMAND", [], ["tag1", "value\\ntest"])
+
+@test
+fn split_29()
+    split("@tag1=value\\1 COMMAND", false, "", "COMMAND", [], ["tag1", "value1"])
+
+@test
+fn split_30()
+    split("@tag1=value1\\ COMMAND", false, "", "COMMAND", [], ["tag1", "value1"])
+
+@test
+fn split_31()
+    split("@tag1=1;tag2=3;tag3=4;tag1=5 COMMAND", false, "", "COMMAND", [], ["tag1", "5", "tag2", "3", "tag3", "4"])
+
+@test
+fn split_32()
+    split("@tag1=1;tag2=3;tag3=4;tag1=5;vendor/tag2=8 COMMAND", false, "", "COMMAND", [], ["tag1", "5", "tag2", "3", "tag3", "4", "vendor/tag2", "8"])
+
+@test
+fn split_33()
+    split(":SomeOp MODE #channel :+i", true, "SomeOp", "MODE", ["#channel", "+i"], [])
+
+@test
+fn split_34()
+    split(":SomeOp MODE #channel +oo SomeUser :AnotherUser", true, "SomeOp", "MODE", ["#channel", "+oo", "SomeUser", "AnotherUser"], [])
+
+@test
+fn join_00()
+    join([], false, "", "foo", ["bar", "baz", "asdf"], ["foo bar baz asdf", "foo bar baz :asdf"])
+
+@test
+fn join_01()
+    join([], true, "src", "AWAY", [], [":src AWAY"])
+
+@test
+fn join_02()
+    join([], true, "src", "AWAY", [""], [":src AWAY :"])
+
+@test
+fn join_03()
+    join([], true, "coolguy", "foo", ["bar", "baz", "asdf"], [":coolguy foo bar baz asdf", ":coolguy foo bar baz :asdf"])
+
+@test
+fn join_04()
+    join([], false, "", "foo", ["bar", "baz", "asdf quux"], ["foo bar baz :asdf quux"])
+
+@test
+fn join_05()
+    join([], false, "", "foo", ["bar", "baz", ""], ["foo bar baz :"])
+
+@test
+fn join_06()
+    join([], false, "", "foo", ["bar", "baz", ":asdf"], ["foo bar baz ::asdf"])
+
+@test
+fn join_07()
+    join([], true, "coolguy", "foo", ["bar", "baz", "asdf quux"], [":coolguy foo bar baz :asdf quux"])
+
+@test
+fn join_08()
+    join([], true, "coolguy", "foo", ["bar", "baz", "  asdf quux "], [":coolguy foo bar baz :  asdf quux "])
+
+@test
+fn join_09()
+    join([], true, "coolguy", "PRIVMSG", ["bar", "lol :) "], [":coolguy PRIVMSG bar :lol :) "])
+
+@test
+fn join_10()
+    join([], true, "coolguy", "foo", ["bar", "baz", ""], [":coolguy foo bar baz :"])
+
+@test
+fn join_11()
+    join([], true, "coolguy", "foo", ["bar", "baz", "  "], [":coolguy foo bar baz :  "])
+
+@test
+fn join_12()
+    join([], true, "coolguy", "foo", ["b\tar", "baz"], [":coolguy foo b\tar baz", ":coolguy foo b\tar :baz"])
+
+@test
+fn join_13()
+    join(["asd", ""], true, "coolguy", "foo", ["bar", "baz", "  "], ["@asd :coolguy foo bar baz :  ", "@asd= :coolguy foo bar baz :  "])
+
+@test
+fn join_14()
+    join(["asd", ""], true, "coolguy", "foo", ["bar", "baz", "  "], ["@asd :coolguy foo bar baz :  "])
+
+@test
+fn join_15()
+    join(["a", "b\\and\nk", "d", "gh;764"], false, "", "foo", [], ["@a=b\\\\and\\nk;d=gh\\:764 foo", "@d=gh\\:764;a=b\\\\and\\nk foo"])
+
+@test
+fn join_16()
+    join(["a", "b\\and\nk", "d", "gh;764"], false, "", "foo", ["par1", "par2"], ["@a=b\\\\and\\nk;d=gh\\:764 foo par1 par2", "@a=b\\\\and\\nk;d=gh\\:764 foo par1 :par2", "@d=gh\\:764;a=b\\\\and\\nk foo par1 par2", "@d=gh\\:764;a=b\\\\and\\nk foo par1 :par2"])
+
+@test
+fn join_17()
+    join(["foo", "\\\\;\\s \r\n"], false, "", "COMMAND", [], ["@foo=\\\\\\\\\\:\\\\s\\s\\r\\n COMMAND"])
+
+@test
+fn userhost_00()
+    userhost("coolguy", "coolguy", "", "")
+
+@test
+fn userhost_01()
+    userhost("coolguy!ag@127.0.0.1", "coolguy", "ag", "127.0.0.1")
+
+@test
+fn userhost_02()
+    userhost("coolguy!~ag@localhost", "coolguy", "~ag", "localhost")
+
+@test
+fn userhost_03()
+    userhost("coolguy@127.0.0.1", "coolguy", "", "127.0.0.1")
+
+@test
+fn userhost_04()
+    userhost("coolguy!ag", "coolguy", "ag", "")
+
+@test
+fn userhost_05()
+    userhost("coolguy!ag@net\x035w\x03ork.admin", "coolguy", "ag", "net\x035w\x03ork.admin")
+
+@test
+fn userhost_06()
+    userhost("coolguy!~ag@n\x02et\x0305w\x0fork.admin", "coolguy", "~ag", "n\x02et\x0305w\x0fork.admin")
