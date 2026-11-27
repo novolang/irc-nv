@@ -1,6 +1,6 @@
 [package]
 name        = "irc-nv"
-version     = "0.1.0"
+version     = "0.1.1"
 description = "IRC client protocol for novo-lang over bytes the caller moves: the message form of RFC 1459 and RFC 2812 with the IRCv3 message tags, the case mappings, the numerics, the ISUPPORT tokens and the mode strings they govern, CTCP with its quoting, capability negotiation and SASL PLAIN as a carrier, and a client session that registers, answers PING and retries a nick in use. No sockets and no allocation."
 license     = "Apache-2.0"
 stability   = "experimental"

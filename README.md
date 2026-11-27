@@ -61,22 +61,22 @@ fn sent(var c: IrcClient) -> Str
 
 fn main() [io]
     var c = ircsess.irc_client("bob", "bob", "Bob Jones")
-    let _ = ircsess.irc_connect(var c)
+    ircsess.irc_connect(var c)
     println(sent(var c))   // NICK bob | USER bob 0 * :Bob Jones |
 
     // The server has the nick: the client sends a new one by itself.
-    let _ = hear(var c, ":irc.example 433 * bob :Nickname is already in use\r\n")
+    hear(var c, ":irc.example 433 * bob :Nickname is already in use\r\n")
     println(sent(var c))   // NICK bob_ |
 
     // The welcome completes registration; the client joins and speaks.
     let ev = hear(var c, ":irc.example 001 bob_ :Welcome\r\n")
-    let _ = ircsess.irc_join(var c, "#novo", "")
-    let _ = ircsess.irc_privmsg(var c, "#novo", "hello, channel")
+    ircsess.irc_join(var c, "#novo", "")
+    ircsess.irc_privmsg(var c, "#novo", "hello, channel")
     println("${ev == ircsess.IRC_EV_REGISTERED} ${c.state == ircsess.IRC_ST_ONLINE}")   // true true
     println(sent(var c))   // JOIN #novo | PRIVMSG #novo :hello, channel |
 
     // A tagged message with a prefix is located in place and read by part.
-    let _ = hear(var c, "@time=2026-11-11T12:00:00.000Z :alice!al@host.example PRIVMSG #novo :hi bob_\r\n")
+    hear(var c, "@time=2026-11-11T12:00:00.000Z :alice!al@host.example PRIVMSG #novo :hi bob_\r\n")
     println(ircview.irc_nick_str(var c.rx))   // alice
     println(ircview.irc_param_str(var c.rx, 1))   // hi bob_
     println(ircview.irc_tag_str(var c.rx, "time") ?? "no time")   // 2026-11-11T12:00:00.000Z

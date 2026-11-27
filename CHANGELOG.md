@@ -5,6 +5,12 @@ All notable changes to irc-nv are recorded here. The format is
 package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 with the pre-1.0 rule that a breaking change bumps the MINOR number.
 
+## 0.1.1
+
+### Changed
+
+- The README program calls `irc_connect`, `irc_join`, `irc_privmsg` and its `hear` function without a binding.  No signature of the package changed.
+
 ## 0.1.0
 
 The first release.
