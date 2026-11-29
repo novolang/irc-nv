@@ -113,18 +113,6 @@ fn reset_chanmodes(var s: IrcSupport) []
     set_lit(var s.mode_c, "l")
     set_lit(var s.mode_d, "imnpst")
 
-// The value of a hexadecimal digit, or -1.
-@tier(embedded)
-@no_alloc
-fn hex_value(c: Int) -> Int []
-    if c >= '0' and c <= '9'
-        return c - '0'
-    if c >= 'a' and c <= 'f'
-        return c - 'a' + 10
-    if c >= 'A' and c <= 'F'
-        return c - 'A' + 10
-    -1
-
 // Copy the octets from `a` to `b` of the line into `out`, turning `\xHH` into
 // the octet.  False when `out` is full.
 @tier(embedded)
@@ -137,8 +125,8 @@ fn value_into(var m: IrcMsg, a: Int, b: Int, var out: IrcSmall) -> Bool []
             return true
         var c = m.buf[i] as Int
         if c == 92 and i + 3 < b and (m.buf[i + 1] as Int) == 'x'
-            let hi = hex_value(m.buf[i + 2] as Int)
-            let lo = hex_value(m.buf[i + 3] as Int)
+            let hi = ascii.hex_value(m.buf[i + 2] as Int)
+            let lo = ascii.hex_value(m.buf[i + 3] as Int)
             if hi >= 0 and lo >= 0
                 c = hi * 16 + lo
                 i = i + 3

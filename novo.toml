@@ -1,6 +1,6 @@
 [package]
 name        = "irc-nv"
-version     = "0.1.1"
+version     = "0.1.2"
 description = "IRC client protocol for novo-lang over bytes the caller moves: the message form of RFC 1459 and RFC 2812 with the IRCv3 message tags, the case mappings, the numerics, the ISUPPORT tokens and the mode strings they govern, CTCP with its quoting, capability negotiation and SASL PLAIN as a carrier, and a client session that registers, answers PING and retries a nick in use. No sockets and no allocation."
 license     = "Apache-2.0"
 stability   = "experimental"
@@ -9,7 +9,7 @@ layer       = "core"
 tags        = ["irc", "rfc1459", "rfc2812", "ircv3", "message-tags", "ctcp", "sasl", "isupport", "embedded", "sans-io", "no-alloc"]
 repository  = "https://github.com/novolang/irc-nv"
 maintainers = ["novo-lang"]
-novo        = ">= 0.24.1"
+novo        = ">= 0.26.3"
 
 # The layer is `core`: nothing in the package reads a socket, a clock or a
 # register, and its functions declare no effect.  `ircview` is the one module
